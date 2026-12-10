@@ -10,8 +10,9 @@ reads `<repo>/.agent-kit/guard.json` and blocks what the policy forbids, with th
 the file it does nothing. On any internal error it blocks, so a broken policy never lets a command through.
 
 **Where it stops.** It catches honest mistakes: `git push`, `firebase deploy`, a command without the project's
-wrapper. Syntax it does not know is blocked instead of parsed: a separator glued to a redirection (`&&>`), a wrapper
-option or a yarn/pnpm global option it does not list. That costs a few false positives and ends the rounds of new
+wrapper. Syntax it does not know is blocked instead of parsed: a separator glued to a redirection (`&&>`) or a wrapper
+option it does not list. A yarn/pnpm global option it does not list is blocked only when a rule could match one of
+the programs the command might run, so `pnpm --version` stays allowed. That costs a few false positives and ends the rounds of new
 parser cases (four review rounds kept finding them). Rewrite a blocked command more plainly.
 
 **It is a reminder for the agent, not a security barrier.** It reads the command text, so there will always be ways

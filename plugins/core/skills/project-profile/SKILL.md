@@ -50,10 +50,9 @@ and an untracked profile are the user's own and are used as they are.
 
 **Which base branch.** The branch under review never chooses its own base. In order: `--base` (any revision you
 type, `HEAD~3` included); `base_branch` from the default branch's committed profile; from your untracked profile;
-from a profile committed on the branch, only when the revision it names does not contain the branch's commit (so an
-alias such as `feature/x~0`, `refs/heads/feature/x` or a tag of the branch is ignored) and its own committed profile
-names the same base (a GitFlow `develop`); otherwise the default branch. Without a default branch, pass `--base`
-(also to `doctor`).
+otherwise the default branch. A profile committed on the branch is never consulted for the base (it could name
+itself or its own parent); on a GitFlow repository, pass `--base develop` or set `base_branch` on the default
+branch's profile. Without a default branch, pass `--base` (also to `doctor`).
 
 **Partial clones.** The kit never fetches into your repository. In a clone made with `--filter=blob:none`, a run
 stops with a clear message when the base's files are not local: fetch them yourself, or use a full clone.

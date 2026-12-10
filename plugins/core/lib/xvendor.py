@@ -232,21 +232,14 @@ def profile_flag(root, key):
     return parse_profile_text(p.read_text())[0].get(key) if p.exists() else None
 
 
-def contains(root, ancestor, descendant):
-    """True when `ancestor` is reachable from `descendant` (or is the same commit)."""
-    return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=root,
-                          capture_output=True, env=READ_ENV).returncode == 0
-
-
 def trusted_base(root, explicit=None, head="HEAD"):
     """The branch to review `head` against, never chosen by the change under review:
     1. an explicit --base (any revision the person or agent typed, HEAD~3 included);
     2. `base_branch` from the default branch's committed profile;
     3. `base_branch` from an untracked local profile: the user's own, used as it is;
-    4. `base_branch` from the profile committed at `head`, only when that revision exists, does not contain `head`
-       (an alias such as feature/x~0, refs/heads/feature/x or a tag of the branch itself does), and its own committed
-       profile names the same base (a GitFlow trunk like develop);
-    5. the default branch. Without one, --base is required."""
+    4. the default branch. Without one, --base is required.
+    A profile committed on the branch under review never sets the base: two review rounds found ways for it to name
+    itself or its own parent (aliases, @~1), so it is not consulted at all."""
     if explicit:
         return resolve_ref(root, str(explicit))
     default = default_base(root, required=False)
@@ -256,15 +249,9 @@ def trusted_base(root, explicit=None, head="HEAD"):
         ref = base_named_in(local.read_text())                    # the user's own profile
         if ref and is_head_name(ref):
             die(f"`{ref}` cannot be the base: the base must be a branch other than the one under review")
-    elif not ref:
-        candidate = base_named_in(committed)
-        found = next((c for c in (candidate, f"origin/{candidate}") if ref_exists(root, c)), None) \
-            if candidate and not is_head_name(candidate) else None
-        if found and not contains(root, head, found) and base_named_in(show_file(root, found, PROFILE)) == candidate:
-            ref = candidate
-        elif candidate:
-            warn(f"ignoring base_branch `{candidate}` from the committed profile: it does not exist, it contains the "
-                 "change under review, or its own profile does not name it as the base")
+    elif not ref and base_named_in(committed):
+        warn(f"ignoring base_branch `{base_named_in(committed)}` from the profile committed on this branch: a branch "
+             "never chooses its own base. Pass --base, or set base_branch on the default branch's profile")
     ref = ref or default
     if not ref:
         die("could not find the base branch; pass --base")
@@ -394,9 +381,12 @@ class Shadow:
                      f"the base version: {', '.join(absent[:5])}")
                 self.g("update-index", "-z", "--force-remove", "--stdin", work_tree=self.root,
                        input="\0".join(absent) + "\0")
-                kept = self.g("ls-tree", "-z", parent, "--", *absent, strip=False)
-                if kept.strip("\0"):
-                    self.g("update-index", "-z", "--index-info", work_tree=self.root, input=kept)
+                wanted = set(absent)                               # filtered here, not passed on the command line
+                kept = [e for e in self.g("ls-tree", "-r", "-z", parent, strip=False).split("\0")
+                        if e and e.split("\t", 1)[1] in wanted]
+                if kept:
+                    self.g("update-index", "-z", "--index-info", work_tree=self.root,
+                           input="\0".join(kept) + "\0")
         self._pin_to_head(KIT_DIR)
         return self._commit(self.g("write-tree"), parent, label)
 
@@ -411,11 +401,15 @@ class Shadow:
         return os.path.lexists(full) and (full.is_symlink() or not full.is_dir())
 
     def _present_in_user_repo(self, shas):
-        """The objects the user's repository has locally. `rev-list --missing=print` lists absent ones without
-        fetching them, on every supported git version."""
-        out = git("rev-list", "--objects", "--no-walk", "--missing=print", "--no-object-names", *shas,
-                  cwd=self.root, check=False)
-        absent = {x[1:] for x in out.split() if x.startswith("?")}
+        """The objects the user's repository has locally, without fetching any. The ids go on stdin (a large
+        sparse checkout would overflow the command line). When git cannot tell (an older git dies on a missing
+        tip), every object counts as absent, so those files keep the base version: never "all present"."""
+        r = subprocess.run(["git", "rev-list", "--objects", "--no-walk", "--missing=print", "--no-object-names",
+                            "--stdin"], input="\n".join(shas) + "\n", cwd=self.root, capture_output=True,
+                           text=True, env=READ_ENV)
+        if r.returncode != 0:
+            return set()
+        absent = {x[1:] for x in r.stdout.split() if x.startswith("?")}
         return set(shas) - absent
 
     def _missing(self, shas):

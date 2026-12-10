@@ -221,7 +221,7 @@ class Rounds(RepoCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.state()["base"], "trunk")
 
-    def test_a_gitflow_trunk_that_names_itself_is_the_base(self):
+    def test_a_gitflow_trunk_is_chosen_with_base_not_by_the_branch_profile(self):
         self.replace_base_profile(None)                                   # main has no profile
         self.git("checkout", "-q", "-b", "develop", "main")
         self.write(".agent-kit/project.md", PROFILE.replace("base_branch: main", "base_branch: develop"))
@@ -229,7 +229,10 @@ class Rounds(RepoCase):
         self.git("commit", "-q", "-m", "profile on develop")
         self.git("checkout", "-q", "feature/x")
         self.git("rebase", "-q", "develop")
-        self.start()
+        r = self.pr("start", "--host", "claude")
+        self.assertIn("ignoring base_branch `develop`", r.stderr)          # a committed profile never sets the base
+        r = self.pr("start", "--host", "claude", "--base", "develop")
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.state()["base"], "develop")
 
     def test_a_sparse_file_missing_locally_keeps_the_base_version(self):
@@ -250,7 +253,7 @@ class Rounds(RepoCase):
     def test_a_branch_cannot_be_its_own_base_through_an_alias(self):
         self.replace_base_profile(None)                                   # nothing on main decides the base
         self.git("tag", "self-tag")
-        for alias in ("feature/x~0", "refs/heads/feature/x", "self-tag"):
+        for alias in ("feature/x~0", "refs/heads/feature/x", "self-tag", "@~1", "feature/x~1", "HEAD@{0}~1"):
             with self.subTest(alias=alias):
                 self.write(".agent-kit/project.md", PROFILE.replace("base_branch: main", f"base_branch: {alias}"))
                 self.git("add", ".agent-kit/project.md")
@@ -305,6 +308,17 @@ class Rounds(RepoCase):
         self.assertEqual(self.pr("verify").returncode, 0)
         seen = json.loads((self.capture / "round-1.env.json").read_text())
         self.assertNotIn("notes.txt", seen["files"])
+
+    def test_a_large_sparse_checkout_does_not_overflow_the_command_line(self):
+        n = 30000                                                         # ids alone exceed macOS's 1 MB ARG_MAX
+        entries = "".join(f"100644 {i:040x}\tsparse/f{i:05d}.txt\n" for i in range(1, n + 1))
+        subprocess.run(["git", "update-index", "--index-info"], input=entries, cwd=self.repo, text=True, check=True)
+        paths = "".join(f"sparse/f{i:05d}.txt\n" for i in range(1, n + 1))
+        subprocess.run(["git", "update-index", "--skip-worktree", "--stdin"], input=paths, cwd=self.repo, text=True,
+                       check=True)
+        r = self.pr("start", "--host", "claude")
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertIn(f"{n} sparse file(s) are not in the local object store", r.stderr)
 
     def test_head_is_never_a_base(self):
         self.replace_base_profile(None)

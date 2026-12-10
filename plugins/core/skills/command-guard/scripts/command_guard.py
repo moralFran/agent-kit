@@ -93,6 +93,7 @@ class GuardError(Exception):
     pass
 
 
+AMBIGUOUS = "\0ambiguous"                                      # yarn/pnpm with an option the guard does not know
 SUBSTITUTION = re.compile(r"\$\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
 YARN_PNPM_COMMANDS = {
     "add", "audit", "bin", "build", "cache", "config", "create", "dedupe", "dlx", "env", "exec", "explain", "fetch",
@@ -418,8 +419,9 @@ def unwrap(tokens, depth):
                 k += 2
             elif opt in YARN_PNPM_VALUES or opt in YARN_PNPM_FLAGS:
                 k += 1
-            else:
-                raise GuardError(f"`{prog}` option `{tokens[k]}` is not one the guard knows")
+            else:                                                  # unknown option: which program runs is unclear
+                yield [AMBIGUOUS, prog] + tokens[k:]               # blocked only if a rule could match it
+                return
         if k < len(tokens) and tokens[k] in ("run", "exec", "dlx") and k + 1 < len(tokens):
             k += 1                                                 # yarn run <bin> also runs a binary
         if k < len(tokens) and tokens[k] not in YARN_PNPM_COMMANDS:
@@ -474,6 +476,9 @@ def glob_any(value, patterns):
 
 def matches(rule, cmd):
     progs = rule["command"] if isinstance(rule["command"], list) else [rule["command"]]
+    if cmd[0] == AMBIGUOUS:                                    # any word that could be the program it runs
+        words = [w for w in cmd[2:] if not w.startswith("-")]
+        return bool(set(progs) & (set(words) | {package_bin(w) for w in words}))
     if cmd[0] not in progs:
         return False
     pos, opts = positionals(cmd[0], cmd[1:])
@@ -513,6 +518,11 @@ def decide(rules, line):
         for r in rules:
             if matches(r, cmd):
                 rid = f" [{r['id']}]" if r.get("id") else ""
+                if cmd[0] == AMBIGUOUS:
+                    shown = " ".join(cmd[1:])[:160]
+                    return True, (f"Blocked by this repository's command guard{rid}: `{shown}` has an option the "
+                                  "guard does not know, so it cannot tell which program runs, and a rule covers one "
+                                  f"of them. {r['reason']}")
                 return True, f"Blocked by this repository's command guard{rid}: `{' '.join(cmd)[:160]}`. {r['reason']}"
     return False, ""
 

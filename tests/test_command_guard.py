@@ -58,11 +58,11 @@ BLOCKED = [
     "function f { git push; }", "function f() { git push; }", "coproc g { git push; }",
     "yarn --cwd app firebase deploy", "pnpm -C app firebase deploy", "pnpm --filter web firebase deploy",
     "yarn run firebase deploy", "pnpm --dir=app exec firebase deploy", "cat <<< x\ngit push",
+    "yarn --mystery x firebase deploy",                     # unknown option, and a rule covers firebase
 ]
 # Commands the parser cannot read are denied as a whole (exit 2 from `check`, deny from the hook).
 UNREADABLE = ["echo $'it\\'s <<EOF'\ngit push", "echo 'unclosed", "true&&>/dev/null git push",
-              "true;>/dev/null git push", "timeout --weird 60 git push", "sudo --brand-new-flag git push",
-              "yarn --mystery x firebase deploy"]
+              "true;>/dev/null git push", "timeout --weird 60 git push", "sudo --brand-new-flag git push"]
 ALLOWED = [
     "git status", "git log --oneline -5", "git diff HEAD~1", "git branch", "git branch -a", "git show HEAD",
     "make test-functions TEST=x", "make flutter-test", "make functions-version-stamp SUMMARY=x", "fvm flutter test",
@@ -80,6 +80,7 @@ ALLOWED = [
     "timeout --foreground 60 make test", "timeout -s KILL 60 make test", "sudo -E make test", "nice -n10 make test",
     "stdbuf -oL make test", "yarn --cwd app install", "pnpm -C app test", "pnpm --filter web run build",
     "echo $((1 << 2))", "(( x << 2 )); echo ok", "cat <<< 'a here-string'", "make test 2>&1 >/dev/null",
+    "pnpm --version", "yarn --immutable", "yarn --mystery x lint",  # unknown option, but no rule could match
 ]
 
 
