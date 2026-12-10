@@ -91,16 +91,13 @@ def save_state(d, st):
 def start(args):
     root = xv.repo_root()
     host, verifier = args.host, xv.other(args.host)
-    local = root / xv.PROFILE
-    local_meta = xv.parse_profile(local)[0] if local.exists() else {}
-    base = xv.resolve_ref(root, args.base or local_meta.get("base_branch") or xv.default_base(root))
+    base = xv.trusted_base(root, args.base)
     merge_base = git("merge-base", base, "HEAD", cwd=root)
     xv.trusted_profile(root, merge_base)                  # refuses a profile that arrives with the change
     xv.require_verifier(verifier, host, "pr_review.py doctor")
     branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
-    rid = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") + "-" + time.strftime("%Y%m%d-%H%M%S")
-    d = xv.runs_dir(root) / f"pr-review-{rid}"
-    d.mkdir(parents=True)
+    rid = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-")
+    d = xv.new_run_dir(root, f"pr-review-{rid}")
     shadow = xv.Shadow(d, root).init()
     base_snap = shadow.import_commit(merge_base, f"base {base} at {merge_base[:10]}")
     s0 = shadow.capture_tree("pr-review snapshot 0", base_snap)
@@ -372,7 +369,7 @@ def doctor(args):
         add("fail", "git on PATH")
         report()
     gv = re.search(r"(\d+)\.(\d+)", subprocess.run(["git", "--version"], capture_output=True, text=True).stdout)
-    add("ok" if gv and (int(gv.group(1)), int(gv.group(2))) >= (2, 17) else "fail", "git 2.17 or later",
+    add("ok" if gv and (int(gv.group(1)), int(gv.group(2))) >= (2, 25) else "fail", "git 2.25 or later",
         gv.group(0) if gv else "unknown")
     r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if r.returncode != 0:
@@ -398,13 +395,14 @@ def doctor(args):
             add("ok" if ok else "fail", "isolation for setup and test commands",
                 "sandbox-exec" if ok else "needs sandbox-exec (macOS); or set `isolate_commands: false`")
 
-    base = meta.get("base_branch") or ""
-    if not base:
-        o = subprocess.run(["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd=root,
-                           capture_output=True, text=True)
-        base = o.stdout.strip().replace("refs/remotes/", "") if o.returncode == 0 else "main"
-    found = next((c for c in (base, f"origin/{base}") if xv.ref_exists(root, c)), None)
-    add("ok" if found else "fail", "base branch", found or f"`{base}` not found locally (git fetch origin {base})")
+    try:
+        found = xv.trusted_base(root, args.base)         # never from this branch's own profile
+        add("ok", "base branch", found)
+    except SystemExit:
+        found = None
+        add("fail", "base branch", "not found or not allowed (see the message above)")
+    for w in xv.profile_warnings(meta):
+        add("warn", "project profile", w)
 
     verifier = xv.other(args.host)
     ok, detail = xv.verifier_logged_in(verifier)
@@ -426,12 +424,24 @@ def doctor(args):
     if not cmd:
         add("warn", "test_command", "empty: the verifier will look for the tests on its own")
     elif args.run_tests:
-        t0 = time.time()
-        norm = xv.normalize_profile(dict(meta))
-        code, out = xv.run_isolated(cmd, root, norm, norm["timeout_minutes"] * 60)
-        tail = out.splitlines()[-1:] or [""]
-        add("ok" if code == 0 else "fail", f"test_command `{cmd}`",
-            f"exit {code} in {round(time.time() - t0)} s: {tail[0][:150]}")
+        # the command that runs comes from the trusted profile (the base version when this branch changed it)
+        if not found:                                    # HEAD would make the branch's own profile trusted
+            add("fail", "test_command", "not run: no trusted base to take the profile from (pass --base)")
+            report()
+        try:
+            tmeta, _, _ = xv.trusted_profile(root, git("merge-base", found, "HEAD", cwd=root))
+        except SystemExit:
+            add("fail", "test_command", "no trusted profile to take the command from (see the message above)")
+            report()
+        cmd = tmeta.get("test_command") or ""
+        if not cmd:
+            add("warn", "test_command", "the trusted profile has none, so nothing ran")
+        else:
+            t0 = time.time()
+            code, out = xv.run_isolated(cmd, root, tmeta, tmeta["timeout_minutes"] * 60)
+            tail = out.splitlines()[-1:] or [""]
+            add("ok" if code == 0 else "fail", f"test_command `{cmd}` (trusted profile)",
+                f"exit {code} in {round(time.time() - t0)} s: {tail[0][:150]}")
     else:
         add("warn", f"test_command `{cmd}`", "not run; `--run-tests` runs it")
 
@@ -467,6 +477,7 @@ def main():
     t.add_argument("--run")
     dr = sub.add_parser("doctor")
     dr.add_argument("--host", required=True, choices=["claude", "codex"])
+    dr.add_argument("--base", help="the branch to review against, when it cannot be found on its own")
     dr.add_argument("--live", action="store_true", help="make one tiny real call to the verifier")
     dr.add_argument("--run-tests", action="store_true", help="run the profile's test_command")
     args = ap.parse_args()

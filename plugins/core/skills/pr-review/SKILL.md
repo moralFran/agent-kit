@@ -56,6 +56,7 @@ uses the base branch's version.
 ```
 pr_review.py verify
 ```
+**Cost:** every `verify` round runs the other vendor's model through its CLI, on that vendor's plan quota or API credits (Claude runs on the plan login; the script removes `ANTHROPIC_API_KEY` so it never bills the API). A loop is up to three rounds; `doctor --live` makes one tiny call. Tell the user before the first round in a session when quota is a concern.
 The verifier gets the review, the diffs, the project rules and the guidelines, and runs tests in its own copy. A
 round usually takes a few minutes; let the command run to the end. The script then prints the round's result and
 writes `<run>/round-N.verify.md` and `<run>/PR-REVIEW.md`.

@@ -14,7 +14,26 @@ ROUTED = [
     ("passa um handoff pro codex continuar", "project-memory"),
     ("gera o html interativo com os fluxos afetados desse commit", "change-explorer"),
     ("reescreve esse texto mais curto", "unslop"),
+    ("revisa o código dessa branch antes do merge", "pr-review"),
+    ("o checkout parou de funcionar depois do deploy", "bug-fix"),
+    ("tem um bug no login, corrige", "bug-fix"),
+    ("adiciona uma feature de cupom no checkout", "spec-first"),
+    ("coloca isso nos learnings", "project-memory"),
+    ("o login não está funcionando", "bug-fix"),
+    ("corrija o erro no checkout", "bug-fix"),
+    ("the app crashes on startup, please fix it", "bug-fix"),
+    ("o pagamento não tá funcionando desde ontem", "bug-fix"),
+    ("o app crashou no login, corrige", "bug-fix"),
+    ("o teste falhou de novo, conserta", "bug-fix"),
 ]
+# real prompts that fired a skill before the 10/12 tightening, plus the reviewer's example: no skill should be named
+NOT_A_SKILL = ["Review my new project", "vou revisar jaja obrigado", "vou dar um ultimo review ainda no video",
+               "ainda vou terminar a revisao final aqui tb", "qual o proximo possivel video ? PR reviews ?",
+               "ok entao isso e uma falha grave nossa no preparo do experimento",
+               "Ficou uma regressão de legenda no corte 2", "deve ser algum erro de digitação no título",
+               "quero mudar a feature do thumbnail", "manda a spec pro Francisco ler",
+               "olha esse código e me explica o que ele faz", "this will not work with the old API, use v2",
+               "analisa o diff e me diz o tamanho"]
 QUIET = ["renomeia essa variável, sem skill", "just do it: rename x to y", "não precisa de skill, só responde",
          "fix the typo, no skills"]
 
@@ -35,6 +54,12 @@ class Router(RepoCase):
                 out = self.hook("prompt", prompt)
                 self.assertEqual(out["hookEventName"], "UserPromptSubmit")
                 self.assertIn(f"`core:{skill}`", out["additionalContext"])
+
+    def test_broad_words_alone_do_not_name_a_skill(self):
+        for prompt in NOT_A_SKILL:
+            with self.subTest(prompt=prompt):
+                out = self.hook("prompt", prompt)
+                self.assertNotIn("core:", out["additionalContext"], prompt)
 
     def test_other_prompts_get_the_short_reminder(self):
         out = self.hook("prompt", "qual o tamanho da janela de contexto?")
@@ -82,6 +107,21 @@ class Router(RepoCase):
         self.assertIsNone(self.hook("session-start"))
         self.assertIsNone(self.hook("subagent-start"))
         self.assertIsNone(self.hook("prompt", "corrige esse bug"))
+
+    def test_a_quoted_false_turns_routing_off(self):
+        self.write(".agent-kit/project.md", (self.repo / ".agent-kit/project.md").read_text()
+                   .replace("language: en", 'language: en\nskill_routing: "false"'))
+        self.assertIsNone(self.hook("prompt", "corrige esse bug"))
+
+    def test_measure_counts_each_prompt_and_skips_non_strings(self):
+        prompts = self.tmp / "prompts.json"
+        prompts.write_text(json.dumps(["corrige esse bug", "corrige esse bug", "bom dia", 42, None]))
+        r = self.run_script(ROUTER, "measure", str(prompts))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("skipped 2 entries that are not strings", r.stdout)
+        self.assertIn("3 prompts; 2 (67%) name a skill", r.stdout)
+        prompts.write_text(json.dumps({"not": "a list"}))
+        self.assertEqual(self.run_script(ROUTER, "measure", str(prompts)).returncode, 2)
 
     def test_bad_input_never_blocks_the_prompt(self):
         r = self.run_script(ROUTER, "hook", "prompt", stdin="{not json")

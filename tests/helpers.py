@@ -66,7 +66,8 @@ class RepoCase(unittest.TestCase):
         self.capture.mkdir()
         self.env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                     "FAKE_REPORTS": str(self.reports), "FAKE_CAPTURE": str(self.capture)}
-        for k in ("FAKE_LOGGED_OUT", "FAKE_FAIL", "FAKE_WRITE_FILE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
+        for k in ("FAKE_LOGGED_OUT", "FAKE_FAIL", "FAKE_WRITE_FILE", "FAKE_NO_OUTPUT", "CLAUDE_CODE_SESSION_ID",
+                  "CODEX_THREAD_ID", "GIT_CONFIG_GLOBAL",
                   "CODEX_SESSION_ID", "PLUGIN_ROOT", "CODEX_SANDBOX"):
             self.env.pop(k, None)
         self.repo = self.tmp / "repo"

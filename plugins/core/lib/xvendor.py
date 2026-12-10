@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 PROG = "agent-kit"            # set by the caller; prefixes error messages
@@ -30,7 +31,7 @@ KNOWN_KEYS = {"base_branch", "test_command", "lint_command", "allow_commit", "al
 BOOL_KEYS = ("allow_commit", "allow_push", "verifier_network", "memory_stop_check", "isolate_commands",
              "skill_routing")
 PROFILE = ".agent-kit/project.md"
-READ_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+READ_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}   # never fetch in a partial clone
 
 
 def die(msg, code=EXIT_BAD):
@@ -46,8 +47,15 @@ def other(host):
     return {"claude": "codex", "codex": "claude"}[host]
 
 
-def git(*args, cwd=None, env=None, check=True, strip=True):
-    r = subprocess.run(["git", *args], cwd=cwd, env=env or READ_ENV, capture_output=True, text=True)
+KIT_DIR = ".agent-kit"
+# Diffs the kit reads must not depend on the user's git config (external diff, colour, no prefix, relative paths).
+DIFF_CONF = ["-c", "color.ui=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+             "-c", "diff.relative=false", "-c", "diff.submodule=short"]
+DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]
+
+
+def git(*args, cwd=None, env=None, check=True, strip=True, input=None):
+    r = subprocess.run(["git", *args], cwd=cwd, env=env or READ_ENV, capture_output=True, text=True, input=input)
     if check and r.returncode != 0:
         die(f"git {' '.join(args)} failed: {r.stderr.strip()[-400:]}")
     return r.stdout.strip() if strip else r.stdout
@@ -76,6 +84,19 @@ def ignored_dir(path):
 
 def runs_dir(root):
     return ignored_dir(root / ".agent-kit" / "runs")
+
+
+def new_run_dir(root, name):
+    """A fresh run folder `<name>-<time>`, with a -2, -3... suffix when two runs start in the same second."""
+    base = runs_dir(root) / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    for k in range(1, 1000):
+        d = base if k == 1 else base.with_name(f"{base.name}-{k}")
+        try:
+            d.mkdir()
+            return d
+        except FileExistsError:
+            continue
+    die(f"cannot create a run folder next to {base}")
 
 
 # ------------------------------------------------------------------------------------------------- project profile
@@ -124,6 +145,16 @@ def profile_problems(meta):
             out.append(f"`worktree_links` entry `{link}` must be a path inside the repository")
     if "ASK" in [str(v) for v in meta.values()]:
         out.append("a key is still `ASK`: finish the profile with the user")
+    return out
+
+
+def profile_warnings(meta):
+    """Settings that work but probably not as intended."""
+    out = []
+    if meta.get("verifier_network") is True and not split_list(meta.get("verifier_domains")):
+        out.append("`verifier_network: true` without `verifier_domains`: the Claude verifier reaches only the hosts "
+                   "listed there, so it gets no network; the Codex verifier and isolated commands get the whole "
+                   "network")
     return out
 
 
@@ -185,10 +216,66 @@ def trusted_profile(root, base_commit):
     problems = profile_problems(meta)
     if problems:
         die("the project profile has problems:\n- " + "\n- ".join(problems))
+    for w in profile_warnings(meta):
+        warn(w)
     return normalize_profile(meta), body, text
 
 
-def default_base(root):
+def base_named_in(text):
+    value = parse_profile_text(text)[0].get("base_branch") if text else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def profile_flag(root, key):
+    """A value from the working-tree .agent-kit/project.md, read with the validated parser (None when absent)."""
+    p = Path(root) / PROFILE
+    return parse_profile_text(p.read_text())[0].get(key) if p.exists() else None
+
+
+def contains(root, ancestor, descendant):
+    """True when `ancestor` is reachable from `descendant` (or is the same commit)."""
+    return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=root,
+                          capture_output=True, env=READ_ENV).returncode == 0
+
+
+def trusted_base(root, explicit=None, head="HEAD"):
+    """The branch to review `head` against, never chosen by the change under review:
+    1. an explicit --base (any revision the person or agent typed, HEAD~3 included);
+    2. `base_branch` from the default branch's committed profile;
+    3. `base_branch` from an untracked local profile: the user's own, used as it is;
+    4. `base_branch` from the profile committed at `head`, only when that revision exists, does not contain `head`
+       (an alias such as feature/x~0, refs/heads/feature/x or a tag of the branch itself does), and its own committed
+       profile names the same base (a GitFlow trunk like develop);
+    5. the default branch. Without one, --base is required."""
+    if explicit:
+        return resolve_ref(root, str(explicit))
+    default = default_base(root, required=False)
+    ref = base_named_in(show_file(root, default, PROFILE)) if default else None
+    local, committed = root / PROFILE, show_file(root, head, PROFILE)
+    if not ref and local.exists() and committed is None:
+        ref = base_named_in(local.read_text())                    # the user's own profile
+        if ref and is_head_name(ref):
+            die(f"`{ref}` cannot be the base: the base must be a branch other than the one under review")
+    elif not ref:
+        candidate = base_named_in(committed)
+        found = next((c for c in (candidate, f"origin/{candidate}") if ref_exists(root, c)), None) \
+            if candidate and not is_head_name(candidate) else None
+        if found and not contains(root, head, found) and base_named_in(show_file(root, found, PROFILE)) == candidate:
+            ref = candidate
+        elif candidate:
+            warn(f"ignoring base_branch `{candidate}` from the committed profile: it does not exist, it contains the "
+                 "change under review, or its own profile does not name it as the base")
+    ref = ref or default
+    if not ref:
+        die("could not find the base branch; pass --base")
+    return resolve_ref(root, str(ref))
+
+
+def is_head_name(ref):
+    return ref.strip() in ("HEAD", "@", "") or ref.startswith(("HEAD~", "HEAD^", "@{"))
+
+
+def default_base(root, required=True):
     r = subprocess.run(["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd=root,
                        capture_output=True, text=True, env=READ_ENV)
     if r.returncode == 0:
@@ -196,7 +283,9 @@ def default_base(root):
     for cand in ("main", "master", "origin/main", "origin/master"):
         if ref_exists(root, cand):
             return cand
-    die("could not find the base branch; pass --base or set base_branch in .agent-kit/project.md")
+    if required:
+        die("could not find the base branch; pass --base or set base_branch in .agent-kit/project.md")
+    return None
 
 
 def resolve_ref(root, ref):
@@ -229,9 +318,23 @@ class Shadow:
         self.env.update({"GIT_DIR": str(self.dir), "GIT_AUTHOR_NAME": "agent-kit", "GIT_AUTHOR_EMAIL": "agent-kit@local",
                          "GIT_COMMITTER_NAME": "agent-kit", "GIT_COMMITTER_EMAIL": "agent-kit@local"})
 
-    def g(self, *args, work_tree=None, strip=True):
-        env = {**self.env, "GIT_WORK_TREE": str(work_tree)} if work_tree else self.env
-        return git(*self.CONF, *args, cwd=work_tree or self.dir, env=env, strip=strip)
+    def g(self, *args, work_tree=None, strip=True, input=None, env_extra=None):
+        env = {**self.env, "GIT_WORK_TREE": str(work_tree)} if work_tree else dict(self.env)
+        env.update(env_extra or {})
+        return git(*self.CONF, *args, cwd=work_tree or self.dir, env=env, strip=strip, input=input)
+
+    def _import_objects(self, shas):
+        """Copies these objects from the user's repository into the shadow (read with pack-objects only)."""
+        if not shas:
+            return
+        pack = subprocess.run(["git", "pack-objects", "--stdout", "--window=0", "-q"], input="\n".join(shas).encode(),
+                              cwd=self.root, capture_output=True, env=READ_ENV)
+        if pack.returncode != 0:
+            die(f"git pack-objects failed: {pack.stderr.decode(errors='replace')[-300:]}")
+        r = subprocess.run(["git", "index-pack", "--stdin"], input=pack.stdout, cwd=self.dir, capture_output=True,
+                           env=self.env)
+        if r.returncode != 0:
+            die(f"git index-pack failed in the shadow: {r.stderr.decode(errors='replace')[-300:]}")
 
     def init(self):
         git("init", "-q", "--bare", str(self.dir), env=self.env)
@@ -240,29 +343,101 @@ class Shadow:
     def import_commit(self, ref, label):
         """A shadow commit with the same tree as `ref` in the user's repository (no parent, no user history)."""
         tree = git("rev-parse", f"{ref}^{{tree}}", cwd=self.root)
-        objs = subprocess.run(["git", "rev-list", "--objects", tree], cwd=self.root, capture_output=True,
-                              env=READ_ENV)
-        if objs.returncode != 0:
-            die(f"git rev-list {ref} failed: {objs.stderr.decode(errors='replace')[-300:]}")
-        pack = subprocess.run(["git", "pack-objects", "--stdout", "--window=0", "-q"], input=objs.stdout,
-                              cwd=self.root, capture_output=True, env=READ_ENV)
-        if pack.returncode != 0:
-            die(f"git pack-objects failed: {pack.stderr.decode(errors='replace')[-300:]}")
-        r = subprocess.run(["git", "index-pack", "--stdin"], input=pack.stdout, cwd=self.dir, capture_output=True,
-                           env=self.env)
-        if r.returncode != 0:
-            die(f"git index-pack failed in the shadow: {r.stderr.decode(errors='replace')[-300:]}")
+        listed = git("rev-list", "--objects", "--missing=print", "--no-object-names", tree, cwd=self.root)
+        missing = [x[1:] for x in listed.split() if x.startswith("?")]
+        if missing:
+            die(f"this looks like a partial clone: {len(missing)} object(s) of {ref} are not in the local store "
+                "(for example a file's version at the base). The kit never fetches into your repository: fetch them "
+                "yourself (git fetch, or git backfill on git 2.49+) or run from a full clone.", EXIT_SETUP)
+        self._import_objects([x for x in listed.split() if not x.startswith("?")])
         return self._commit(tree, None, label)
 
     def capture_tree(self, label, parent):
-        """Snapshot of the user's working tree as it is now (uncommitted and untracked files included; ignored files
-        and the user's info/exclude respected), as a child of `parent` (a shadow commit)."""
+        """Snapshot of the user's working tree as it is now, as a child of `parent` (a shadow commit):
+        - untracked files that are not ignored (the user's .gitignore and info/exclude), and every file the user's
+          index tracks, even one that matches .gitignore;
+        - skip-worktree (sparse) entries, which are not on disk, keep the content the user's index records;
+        - `.agent-kit/` is pinned to the user's HEAD: committed kit files are part of the change, local edits and
+          untracked kit files (a local profile, memory, runs) are not.
+        - a sparse entry whose blob the local store lacks (a partial clone) keeps the version in `parent`."""
         user_exclude = git_path(self.root, "info/exclude")
         mine = self.dir / "info" / "exclude"
         mine.parent.mkdir(parents=True, exist_ok=True)
         mine.write_text(user_exclude.read_text() if user_exclude.exists() else "")
-        self.g("add", "-A", "--", ".", work_tree=self.root)
+        self.g("add", "-A", "--", ".", work_tree=self.root)          # the index persists: unchanged files are not
+        ignored = git("ls-files", "-z", "-c", "-i", "--exclude-standard", cwd=self.root, strip=False)   # re-hashed
+        forced = [p for p in ignored.split("\0") if p and self._addable(p)]
+        stale = set(self.g("ls-files", "-z", "-c", "-i", "--exclude-standard", work_tree=self.root,
+                           strip=False).split("\0")) - set(forced) - {""}
+        if stale:                                                    # ignored since the last snapshot
+            self.g("update-index", "-z", "--force-remove", "--stdin", work_tree=self.root,
+                   input="\0".join(sorted(stale)) + "\0")
+        if forced:                                                   # tracked files that match .gitignore
+            self.g("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul", work_tree=self.root,
+                   input="\0".join(forced), env_extra={"GIT_LITERAL_PATHSPECS": "1"})
+        sparse = []
+        for rec in git("ls-files", "-s", "-t", "-z", cwd=self.root, strip=False).split("\0"):
+            if rec.startswith("S "):
+                meta, path = rec.split("\t", 1)
+                _, mode, sha, stage = meta.split()
+                if mode != "160000" and stage == "0":
+                    sparse.append((mode, sha, path))
+        if sparse:
+            local = self._present_in_user_repo([sha for _, sha, _ in sparse])
+            absent = [path for _, sha, path in sparse if sha not in local]
+            sparse = [e for e in sparse if e[1] in local]
+            self._import_objects(self._missing([sha for _, sha, _ in sparse]))
+            self.g("update-index", "-z", "--index-info", work_tree=self.root,
+                   input="".join(f"{m} {sha}\t{path}\0" for m, sha, path in sparse))
+            if absent:
+                warn(f"{len(absent)} sparse file(s) are not in the local object store (partial clone?); they keep "
+                     f"the base version: {', '.join(absent[:5])}")
+                self.g("update-index", "-z", "--force-remove", "--stdin", work_tree=self.root,
+                       input="\0".join(absent) + "\0")
+                kept = self.g("ls-tree", "-z", parent, "--", *absent, strip=False)
+                if kept.strip("\0"):
+                    self.g("update-index", "-z", "--index-info", work_tree=self.root, input=kept)
+        self._pin_to_head(KIT_DIR)
         return self._commit(self.g("write-tree"), parent, label)
+
+    def _addable(self, rel):
+        """On disk, a file, and not behind a symlinked folder or inside a nested repository (git refuses those)."""
+        p = self.root
+        for part in Path(rel).parts[:-1]:
+            p = p / part
+            if p.is_symlink() or (p / ".git").exists():
+                return False
+        full = self.root / rel
+        return os.path.lexists(full) and (full.is_symlink() or not full.is_dir())
+
+    def _present_in_user_repo(self, shas):
+        """The objects the user's repository has locally. `rev-list --missing=print` lists absent ones without
+        fetching them, on every supported git version."""
+        out = git("rev-list", "--objects", "--no-walk", "--missing=print", "--no-object-names", *shas,
+                  cwd=self.root, check=False)
+        absent = {x[1:] for x in out.split() if x.startswith("?")}
+        return set(shas) - absent
+
+    def _missing(self, shas):
+        if not shas:
+            return []
+        out = self.g("cat-file", "--batch-check", input="\n".join(shas) + "\n")
+        return [line.split()[0] for line in out.splitlines() if line.endswith(" missing")]
+
+    def _pin_to_head(self, prefix):
+        """Index entries under `prefix` become those committed at the user's HEAD (index only; the work tree is
+        untouched). Committed changes to the kit's files are part of the change and stay visible to the reviewer
+        and the verifier; local edits and untracked kit files (a local profile, memory, runs) are not."""
+        current = self.g("ls-files", "-z", "--", prefix, work_tree=self.root, strip=False)
+        if current.strip("\0"):
+            self.g("update-index", "-z", "--force-remove", "--stdin", work_tree=self.root, input=current)
+        if not ref_exists(self.root, "HEAD"):
+            return
+        entries = git("ls-tree", "-r", "-z", "HEAD", "--", prefix, cwd=self.root, strip=False)
+        if entries.strip("\0"):
+            shas = [e.split()[2] for e in entries.split("\0") if e]
+            self._import_objects(self._missing(shas))
+            self.g("update-index", "-z", "--index-info", work_tree=self.root, input=entries)
 
     def _commit(self, tree, parent, label):
         commit = self.g("commit-tree", tree, *(["-p", parent] if parent else []), "-m", label)
@@ -271,11 +446,12 @@ class Shadow:
         return commit
 
     def diff(self, *args):
-        return self.g("diff", *args, strip=False).rstrip("\n")
+        return self.g(*DIFF_CONF, "diff", *DIFF_FLAGS, *args, strip=False).rstrip("\n")
 
     def names(self, *args):
         """Changed paths between two commits, exactly as stored (no quoting of non-ASCII names)."""
-        return [p for p in self.g("diff", "--name-only", "-z", *args, strip=False).split("\0") if p]
+        return [p for p in self.g(*DIFF_CONF, "diff", "--no-ext-diff", "--name-only", "-z", *args,
+                                  strip=False).split("\0") if p]
 
     def base_of(self, commit):
         """The imported base a snapshot was taken on top of (the snapshot itself for an imported commit)."""
@@ -331,7 +507,7 @@ def changed_files(wt, base_commit):
     marker = wt / ".git" / "agent-kit-baseline"
     baseline = marker.read_text().strip() if marker.exists() else base_commit
     git("add", "-A", cwd=wt, env=env)
-    return git("diff", "--cached", baseline, cwd=wt, env=env, strip=False).rstrip("\n")
+    return git(*DIFF_CONF, "diff", *DIFF_FLAGS, "--cached", baseline, cwd=wt, env=env, strip=False).rstrip("\n")
 
 
 # ------------------------------------------------------------------------------------------------- running commands
@@ -443,6 +619,7 @@ def run_verifier(verifier, wt, prompt, schema, meta, out_dir, timeout):
     if verifier == "codex":
         schema_file, last = out_dir / "verify-schema.json", out_dir / "verify-last.json"
         schema_file.write_text(json.dumps(schema))
+        last.unlink(missing_ok=True)                 # never read the previous round's report as this one
         cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "-C", str(wt), "--sandbox",
                "workspace-write", "-c", 'model_reasoning_effort="high"', "--output-schema", str(schema_file),
                "-o", str(last), "--json"]

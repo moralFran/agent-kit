@@ -18,6 +18,7 @@ The other vendor judges the rest: does the test reproduce *this* bug, and does t
   run inside the repository.
 - `--host` is your tool: `claude` in Claude Code, `codex` in Codex. In Codex, run `verify` with escalated permissions
   (it starts the `claude` CLI); in Claude Code it starts `codex exec`.
+- **Cost:** every `verify` round runs the other vendor's model through its CLI, on that vendor's plan quota or API credits (Claude runs on the plan login; the script removes `ANTHROPIC_API_KEY` so it never bills the API). A fix takes up to three rounds; `doctor --live` makes one tiny call. Tell the user before the first round in a session when quota is a concern.
 - **Rules:** follow `.agent-kit/project.md` (run the `project-profile` skill if it is missing). First time in this
   repository: `python3 <skills folder>/pr-review/scripts/pr_review.py doctor --host <h> --live --run-tests`.
   **Never push; commit only if the profile allows it.**

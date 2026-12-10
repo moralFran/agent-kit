@@ -3,7 +3,7 @@ import json
 import re
 import unittest
 
-from helpers import KIT, RepoCase
+from helpers import KIT, PROFILE, RepoCase
 
 CE = KIT / "plugins" / "core" / "skills" / "change-explorer" / "scripts" / "change_explorer.py"
 
@@ -89,6 +89,50 @@ class Explorer(RepoCase):
         self.assertEqual(r.returncode, 2)
         for text in ("kind", "nope.py", "line 999", "ghost.py", "from/to", "P9", "mars"):
             self.assertIn(text, r.stderr)
+
+    def test_malformed_analysis_is_rejected_not_crashed(self):
+        self.facts()
+        cases = [({"summary": None}, "`summary`: required text"),
+                 ({"flows": [{"title": "F"}]}, "flows[0].nodes: at least one node"),
+                 ({"flows": ["not an object"]}, "flows[0]: must be an object"),
+                 ({"risks": "none"}, "`risks`: a list of objects"),
+                 ({"flows": [{"title": "F", "nodes": [{"id": ["x"], "label": "a", "role": "r", "kind": "module"}]}]},
+                  "flows[0].nodes[0].id: must be text"),
+                 ({"flows": [{"title": "F", "nodes": [{"id": "a", "label": "a", "role": "r", "kind": "module",
+                                                       "files": [["app.py"]]}], "edges": ["a->b"]}]},
+                  "flows[0].edges[0]: must be an object"),
+                 ({"risks": [{"priority": "P2", "title": "t", "evidence": "app.py:1"}]},
+                  "risks[0].evidence: must be a list")]
+        for over, text in cases:
+            with self.subTest(over=over):
+                self.analysis(**over)
+                r = self.ce("render")
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn(text, r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+
+    def test_an_analysis_that_is_not_an_object_is_rejected(self):
+        self.facts()
+        (self.run / "analysis.json").write_text("[]")
+        r = self.ce("render")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("must be a JSON object", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_the_base_follows_the_head_being_explored(self):
+        self.git("checkout", "-q", "main")
+        data = self.facts("--head", "feature/x")
+        self.assertIn("app.py", [f["path"] for f in data["files"]])
+        self.git("checkout", "-q", "feature/x")
+        self.replace_base_profile(None)                                   # nothing on main decides the base
+        self.git("tag", "self-alias")
+        self.write(".agent-kit/project.md", PROFILE.replace("base_branch: main", "base_branch: self-alias"))
+        self.git("add", ".agent-kit/project.md")
+        self.git("commit", "-q", "-m", "the branch names itself through a tag")
+        self.git("tag", "-f", "self-alias")
+        r = self.ce("facts")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ignoring base_branch", r.stderr)
 
     def test_nothing_to_explore(self):
         self.git("checkout", "-q", "main")

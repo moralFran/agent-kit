@@ -81,6 +81,8 @@ JSON
 - `to`: `any`, `claude`, `codex` or a model id.
 - `decisions`: constraints the next agent must keep exactly, word for word if they came from the user.
 - Whoever continues runs `memory.py take H-0007 ...` and, when finished, `memory.py done H-0007 --note "..."`.
+- Only an open handoff can be taken. If the session that took one ended without finishing it, put it back with
+  `memory.py release H-0007 --note "why"`; then it can be taken again.
 
 ## Set up in a repository
 1. `memory.py init`. By default the memory stays local: `.agent-kit/memory/.gitignore` (with `*`) keeps the folder out

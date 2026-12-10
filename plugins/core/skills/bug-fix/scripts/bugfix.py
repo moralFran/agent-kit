@@ -86,8 +86,7 @@ def start(args):
     host, verifier = args.host, xv.other(args.host)
     xv.require_verifier(verifier, host, "pr_review.py doctor")
     slug = re.sub(r"[^a-z0-9]+", "-", (args.title or "bug").lower()).strip("-")[:40] or "bug"
-    d = xv.runs_dir(root) / f"bugfix-{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
-    d.mkdir(parents=True)
+    d = xv.new_run_dir(root, f"bugfix-{slug}")
     shadow = xv.Shadow(d, root).init()
     head_snap = shadow.import_commit(head, f"HEAD at {head[:10]}")
     s_red = shadow.capture_tree("bugfix red snapshot", head_snap)

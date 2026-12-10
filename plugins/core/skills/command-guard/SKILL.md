@@ -9,11 +9,32 @@ The `core` plugin ships a PreToolUse hook on the shell tool, for Claude Code and
 reads `<repo>/.agent-kit/guard.json` and blocks what the policy forbids, with the reason shown to the agent. Without
 the file it does nothing. On any internal error it blocks, so a broken policy never lets a command through.
 
+**Where it stops.** It catches honest mistakes: `git push`, `firebase deploy`, a command without the project's
+wrapper. Syntax it does not know is blocked instead of parsed: a separator glued to a redirection (`&&>`), a wrapper
+option or a yarn/pnpm global option it does not list. That costs a few false positives and ends the rounds of new
+parser cases (four review rounds kept finding them). Rewrite a blocked command more plainly.
+
+**It is a reminder for the agent, not a security barrier.** It reads the command text, so there will always be ways
+around it (a script that runs the command inside, an alias, a language runtime). A rule that must never break also
+goes in the tools' own enforcement: `deny` rules in `.claude/settings.json` and `forbidden` rules in Codex's
+`.codex/rules/` (see below), plus credentials that cannot do the forbidden thing.
+
+Every line of a heredoc body is checked as a command, whatever reads it, with `\`-newline continuations joined
+first: guessing whether a shell will run a body does not converge. A body line the parser cannot read (prose with an apostrophe) is split plainly at `;`, `&`, `|`
+and checked anyway. The cost: a body line that starts with a forbidden command is blocked even when it is only text
+(a commit message line starting with "git push"); write such text to a file another way. Outside heredocs, a command
+the parser cannot read is blocked as a whole; rewrite it more simply.
+
 - **Script:** `scripts/command_guard.py` in this skill's folder (in Claude Code:
   `${CLAUDE_PLUGIN_ROOT}/skills/command-guard/scripts/command_guard.py`).
-- **What it understands:** compound commands (`&&`, `||`, `;`, `|`), parentheses, `$(...)` and backticks,
-  `bash -c`/`sh -c`/`zsh -c`, `eval`, `env`/`sudo` wrappers, variable assignments, `git -C <dir>`, `make VAR=x target`,
-  and `npx`/`pnpm dlx` package names.
+- **What it understands:** compound commands (`&&`, `||`, `;`, `|`), parentheses, `$(...)` and backticks, shell
+  keywords (`if`, `while`, `for ... do`, `!`, `{ }`), `bash -c` (long options like `--norc` are not `-c`), `eval`,
+  `env -S`, here-strings fed to a shell, wrappers and their arguments (`sudo -u x`, `timeout 60`, `nice -n 5`,
+  `xargs`, `stdbuf`), `watch 'cmd'`, `flock FILE -c 'cmd'`, `env -S'cmd'`, `bash <<<'cmd'`, `bash -c -x -- 'cmd'`,
+  process substitution (`<(cmd)`, `>(cmd)`), redirections anywhere (`2>&1`, `&>file`, `>out` before the command or
+  glued to a word), variable assignments, `git -C <dir>`, `make VAR=x target`, and package runners
+  (`npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`; `yarn <bin>` and `pnpm <bin>` are checked both as themselves
+  and as the local program they run).
 - **Codex:** approve the hook once in `/hooks`.
 
 ## Write a policy

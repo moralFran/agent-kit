@@ -10,6 +10,7 @@ plus archive/<year>.md for finished sync entries and handoffs.
     memory.py init [--shared]
     memory.py new sync|warning|learning|handoff --model M --tool T [--json FILE] [--session ID]   (JSON on stdin)
     memory.py take H-0003 --model M --tool T [--session ID]
+    memory.py release H-0003 [--note TEXT]   a taken handoff goes back to Open (its session ended without finishing)
     memory.py done S-0012|H-0003|W-0002 [--note TEXT]
     memory.py supersede L-0003 --by L-0009
     memory.py promote L-0003 --to "tests/test_discount.py"   the rule is now enforced elsewhere
@@ -38,6 +39,8 @@ import sys
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SKILL.parent.parent / "lib"))
+import xvendor as xv  # noqa: E402  (shared profile parser)
 ENTRY_RE = re.compile(r"^### ([SWLH])-(\d{4}) · ", re.M)
 SECTION_RE = re.compile(r"^## (.+)$", re.M)
 FILES = {"sync": "sync.md", "warning": "sync.md", "learning": "learnings.md", "handoff": "handoff.md"}
@@ -297,16 +300,42 @@ def set_status(path, eid, status):
     return text, a, b, block
 
 
-def take(args):
+def section_of(text, pos):
+    for name, start, end in sections(text):
+        if start <= pos < end:
+            return name
+    return None
+
+
+def move_handoff(args, verb, source, target, status):
+    """Moves a handoff from `source` to `target` with a new status, under the lock; refuses any other section."""
     if not args.id.startswith("H-"):
-        die("only handoffs (H-NNNN) can be taken")
+        die(f"only handoffs (H-NNNN) can be {verb}")
+    path = mem_dir() / "handoff.md"
+    span = find_entry(need(path), args.id)
+    where = section_of(need(path), span[0]) if span else None
+    if where != source:
+        die(f"{args.id} is not {source.lower()}" + (f" (it is under '## {where}')" if where else " (not found)") +
+            f"; only a handoff under '## {source}' can be {verb}")
+    text, a, b, block = set_status(path, args.id, status)
+    write(path, insert_entry(text[:a] + text[b:], target, block))
+
+
+def take(args):
     with locked():
-        path = mem_dir() / "handoff.md"
-        text, a, b, block = set_status(path, args.id, f"taken by {args.model} · {args.tool} · {now()}")
-        text = text[:a] + text[b:]
-        write(path, insert_entry(text, "Taken", block))
+        move_handoff(args, "taken", "Open", "Taken", f"taken by {args.model} · {args.tool} · {now()}")
         save_claim(mem_dir(), args.id, current_session(args.session))
     print(f"{args.id} taken")
+
+
+def release(args):
+    note = f" · {' '.join(args.note.split())}" if args.note else ""
+    if len(note) > 200:
+        die("note: keep it under 200 characters")
+    with locked():
+        move_handoff(args, "released", "Taken", "Open", f"open · released {now()}{note}")
+        save_claim(mem_dir(), args.id, "")
+    print(f"{args.id} released: open again")
 
 
 def done(args):
@@ -416,6 +445,18 @@ def stop_reasons(d, session):
 
 
 def hook(args):
+    """Hooks fail open: a broken memory file or any internal error never blocks the agent (a Stop hook that exits 2
+    would keep it from stopping). Only a real open claim blocks, through the JSON decision."""
+    try:
+        run_hook(args)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            print("memory: hook skipped (see the message above); run `memory.py check`", file=sys.stderr)
+    except Exception as e:
+        print(f"memory: hook skipped ({type(e).__name__}: {e}); run `memory.py check`", file=sys.stderr)
+
+
+def run_hook(args):
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError:
@@ -434,8 +475,7 @@ def hook(args):
     session = payload.get("session_id") or ""
     if payload.get("stop_hook_active") or not session:
         return
-    profile = root / ".agent-kit" / "project.md"
-    if profile.exists() and re.search(r"^memory_stop_check:\s*false\s*$", profile.read_text(), re.M):
+    if xv.profile_flag(root, "memory_stop_check") is False:
         return
     reasons = stop_reasons(d, session)
     if reasons:
@@ -569,6 +609,9 @@ def main():
     t.add_argument("--model", required=True)
     t.add_argument("--tool", required=True)
     t.add_argument("--session", help="session id; read from the agent's environment by default")
+    rl = sub.add_parser("release")
+    rl.add_argument("id")
+    rl.add_argument("--note")
     dn = sub.add_parser("done")
     dn.add_argument("id")
     dn.add_argument("--note")
@@ -588,7 +631,7 @@ def main():
     sub.add_parser("check")
     args = ap.parse_args()
     {"init": init, "new": new, "take": take, "done": done, "supersede": supersede, "promote": promote,
-     "hook": hook, "list": list_cmd, "archive": archive, "import-sync": import_sync, "check": check}[args.cmd](args)
+     "hook": hook, "release": release, "list": list_cmd, "archive": archive, "import-sync": import_sync, "check": check}[args.cmd](args)
 
 
 if __name__ == "__main__":

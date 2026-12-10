@@ -17,7 +17,8 @@ POLICY = {"rules": [
     {"id": "firebase-deploy", "command": "firebase", "args": [["deploy", "functions:delete"]],
      "reason": "Use the make targets, run by a person."},
     {"id": "gcloud-write", "command": "gcloud", "any": ["deploy", "delete"], "reason": "Read-only cloud access."},
-    {"id": "bare-flutter", "command": ["flutter", "dart"], "reason": "Use fvm flutter / fvm dart."}]}
+    {"id": "bare-flutter", "command": ["flutter", "dart"], "reason": "Use fvm flutter / fvm dart."},
+    {"id": "pnpm-publish", "command": ["pnpm", "yarn"], "args": ["publish"], "reason": "Releases are manual."}]}
 
 BLOCKED = [
     "git push", "git push origin main", "git -C /tmp/x commit -m 'x'", "git -c user.name=x commit -am y",
@@ -29,12 +30,56 @@ BLOCKED = [
     "npx firebase deploy --only functions", "npx -y firebase-tools@13 deploy", "gcloud functions deploy x",
     "gcloud run services delete svc --region us", "flutter test", "dart format lib", "eval 'git push'",
     "git status\ngit push",
+    # reported bypasses (review of 10/12) and their relatives
+    "if git push; then echo ok; fi", "bash --norc -c 'git push'", "bash --login -o pipefail -c 'git push'",
+    "timeout 60 git push", "timeout -s KILL 60 git push", "nice -n 10 git push", "echo x | xargs git push",
+    "for r in a b; do git push; done", "while true; do git push; done", "! git push", "f() { git push; }; f",
+    "env -S 'git push'", "flock /tmp/lock git push", "sudo -u root git push", "until git push; do sleep 1; done",
+    "pnpm publish", "yarn publish --tag next", "pnpm dlx firebase-tools deploy", "npm exec firebase-tools deploy",
+    "bash <<'EOF'\ngit push\nEOF", "sh -s <<EOF\ngit status\ngit push\nEOF", "cat <<EOF\nnote $(git push)\nEOF",
+    "bash <<< 'git push'", "cat <<-EOF\n\tline\n\tEOF\ngit push",
+    # review of 10/12 (second round): cases the previous parser blocked and the first heredoc version let through
+    'echo "<<EOF"\ngit push', "# cat <<EOF\ngit push", "echo $((x<<y))\ngit push",
+    "cat <<'EOF' | bash\ngit push\nEOF", "cat <<'EOF' | sudo bash -s\ngit push\nEOF",
+    "sudo bash <<'EOF'\ngit push\nEOF", "timeout 5 bash <<EOF\ngit push\nEOF", "bash 2>&1 <<EOF\ngit push\nEOF",
+    "eval $(cat <<'EOF'\ngit push\nEOF\n)", 'bash -c "$(cat <<\'EOF\'\ngit push\nEOF\n)"',
+    "bash 2>&1 -c 'git push'", "yarn firebase deploy", "pnpm firebase deploy", "yarn --silent firebase deploy",
+    "watch 'git push'", "watch -n 5 git push", "flock /tmp/l -c 'git push'", "env -S'git push'",
+    "bash <<<'git push'", "cat <<'EOF' | unknown-tool\ngit push\nEOF",
+    # review of 10/12 (third round): heredoc bodies are always checked; redirections; flock; bash -c options
+    "cat <<EOF-x\nEOF\ngit push\nEOF-x", 'cat <<E"O"F\nx\nEOF\ngit push', "x=$(cat <<EOF\ngit push\nEOF\n)",
+    "cat <<'EOF' > >(bash)\ngit push\nEOF", "cat <( git push )",
+    "git push&>/dev/null", "git push>/dev/null", ">/dev/null git push", "2>/dev/null git push",
+    "flock /tmp/l git -c x=y push", "flock -n /tmp/l -c 'git push'", "flock -c 'git push' /tmp/l",
+    "bash -c -x 'git push'", "bash -c -- 'git push'", "cat <<'EOF'\nit's done; git push\nEOF",
+    "cat <<'EOF'\n$(git push) runs nowhere, but a body is always checked\nEOF",
+    # review of 10/12 (fourth round)
+    "cat <<EOF\ngit \\\npush\nEOF", "timeout 60 >/dev/null git push", "timeout 60 2>/dev/null git push",
+    "function f { git push; }", "function f() { git push; }", "coproc g { git push; }",
+    "yarn --cwd app firebase deploy", "pnpm -C app firebase deploy", "pnpm --filter web firebase deploy",
+    "yarn run firebase deploy", "pnpm --dir=app exec firebase deploy", "cat <<< x\ngit push",
 ]
+# Commands the parser cannot read are denied as a whole (exit 2 from `check`, deny from the hook).
+UNREADABLE = ["echo $'it\\'s <<EOF'\ngit push", "echo 'unclosed", "true&&>/dev/null git push",
+              "true;>/dev/null git push", "timeout --weird 60 git push", "sudo --brand-new-flag git push",
+              "yarn --mystery x firebase deploy"]
 ALLOWED = [
     "git status", "git log --oneline -5", "git diff HEAD~1", "git branch", "git branch -a", "git show HEAD",
     "make test-functions TEST=x", "make flutter-test", "make functions-version-stamp SUMMARY=x", "fvm flutter test",
     "fvm dart format lib/x.dart", "echo 'git push is forbidden'", "gcloud logging read 'x' --limit 5",
     "firebase emulators:start", "ls -la && cat README.md", "python3 -c 'print(1)'", "grep -rn 'git push' docs",
+    "bash scripts/run.sh", "bash --norc scripts/run.sh", "timeout 60 make test-functions", "echo 'if git push'",
+    "nice -n 5 make flutter-test", "if git diff --quiet; then echo clean; fi", "for f in a b; do echo $f; done",
+    "pnpm install", "yarn add left-pad", "pnpm dlx prettier --check .",
+    "cat <<'EOF' > notes.md\nit's a note that mentions git push\nEOF",
+    "python3 - <<'EOF'\nprint(\"it's fine\")\nimport subprocess  # git push in a comment\nEOF",
+    "cat <<'EOF' | tee out.txt\nit's text about git push\nEOF", "gh pr create --body-file - <<'EOF'\nit's done\nEOF",
+    "yarn test", "pnpm run build", "yarn add -D jest", "make test 2>&1 | tail -5",
+    "cat <<'EOF'\nit's about git push, in prose\nEOF", "git status >/dev/null 2>&1", "git log > /tmp/log.txt",
+    "flock /tmp/l make test", "bash -c 'echo ok' 2>&1",
+    "timeout --foreground 60 make test", "timeout -s KILL 60 make test", "sudo -E make test", "nice -n10 make test",
+    "stdbuf -oL make test", "yarn --cwd app install", "pnpm -C app test", "pnpm --filter web run build",
+    "echo $((1 << 2))", "(( x << 2 )); echo ok", "cat <<< 'a here-string'", "make test 2>&1 >/dev/null",
 ]
 
 
@@ -56,6 +101,13 @@ class Guard(RepoCase):
                 r = self.check(line)
                 self.assertEqual(r.returncode, 1, f"{line!r} was allowed: {r.stdout}{r.stderr}")
                 self.assertIn("Blocked", r.stdout)
+
+    def test_unreadable_commands_are_denied(self):
+        for line in UNREADABLE:
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line).returncode, 2)
+                r, out = self.hook({"tool_name": "Bash", "cwd": str(self.repo), "tool_input": {"command": line}})
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_allowed_commands(self):
         for line in ALLOWED:

@@ -27,8 +27,17 @@ holds the phrases that switch routing off for one request. Check a prompt withou
 python3 <skill folder>/scripts/router.py check "corrige esse bug no checkout"
 python3 <skill folder>/scripts/router.py catalog
 ```
-A match is a hint: the agent still decides whether the request is that kind of work. Keep patterns specific; a pattern
-that fires on most prompts teaches the agent to ignore the line. After a change, run `kit test`.
+A match is a hint: the agent still decides whether the request is that kind of work. Keep patterns specific: match a
+combination (review + PR/branch/diff, fix + bug/error, new + screen/feature/endpoint), never a broad word alone
+("review", "error", "feature", "spec"). A pattern that fires on most prompts teaches the agent to ignore the line.
+
+Measure before and after a change, on real prompts (a JSON list of strings; keep it out of git):
+```
+python3 <skill folder>/scripts/router.py measure prompts.json
+```
+On 744 real prompts (10/12/2026) the combinations name a skill for 12 of them (2%), down from 58 with single words,
+whose hits were mostly unrelated ("vou revisar jaja", "regressão de legenda"). Add each false positive you find to
+`NOT_A_SKILL` in `tests/test_router.py`, then run `kit test`.
 
 ## Limits
 The hooks steer the agent; they cannot force a skill call. If the agent skips a fitting skill, the session-start rule

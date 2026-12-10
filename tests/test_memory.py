@@ -49,8 +49,8 @@ class Memory(MemoryCase):
     def test_parallel_writers_never_lose_an_entry(self):
         n = 16
         procs = [subprocess.Popen([sys.executable, str(MEMORY), "new", "sync", "--model", "m", "--tool", "t"],
-                                  cwd=self.repo, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True) for _ in range(n)]
+                                  cwd=self.repo, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, text=True) for _ in range(n)]
         for i, p in enumerate(procs):
             p.stdin.write(json.dumps({**SYNC, "title": f"Claim {i}"}))
             p.stdin.close()
@@ -109,6 +109,32 @@ class Memory(MemoryCase):
         positions = [text.index(o) for o in order]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("  1. Step one", text)
+
+    def test_only_an_open_handoff_can_be_taken(self):
+        self.new("handoff", HANDOFF)
+        take = ("take", "H-0001", "--model", "m", "--tool", "t")
+        self.assertEqual(self.mem(*take).returncode, 0)
+        r = self.mem(*take)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("under '## Taken'", r.stderr)
+        self.assertEqual(self.mem("done", "H-0001").returncode, 0)
+        r = self.mem(*take)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("under '## Done'", r.stderr)
+        self.assertIn("H-0001", self.section("handoff.md", "Done"))
+
+    def test_a_released_handoff_can_be_taken_again(self):
+        self.new("handoff", HANDOFF)
+        take = ("take", "H-0001", "--model", "m", "--tool", "t")
+        self.assertEqual(self.mem(*take).returncode, 0)
+        self.assertEqual(self.mem("release", "H-0001", "--note", "session crashed").returncode, 0)
+        self.assertIn("H-0001", self.section("handoff.md", "Open"))
+        self.assertIn("released", self.section("handoff.md", "Open"))
+        self.assertEqual(self.mem(*take).returncode, 0)
+        self.assertEqual(self.mem("release", "H-0001").returncode, 0)
+        r = self.mem("release", "H-0001")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("is not taken", r.stderr)
 
     def test_wrong_kinds_for_take_and_done(self):
         self.new("sync", SYNC)
@@ -258,6 +284,23 @@ class Hooks(MemoryCase):
         out = self.hook("stop")
         self.assertIn("H-0001", out["reason"])
         self.assertIsNone(self.hook("stop", session="s2"))
+
+    def test_a_broken_memory_file_never_blocks_stopping(self):
+        self.new("sync", SYNC, session="s1")
+        (self.dir / "sync.md").write_text("# hand-edited, sections gone\n")
+        env = dict(self.env)
+        payload = {"session_id": "s1", "cwd": str(self.repo)}
+        for event in ("stop", "session-start", "subagent-start"):
+            r = self.mem("hook", event, stdin=json.dumps(payload), env=env)
+            self.assertEqual(r.returncode, 0, f"{event}: {r.stderr}")
+            self.assertEqual(r.stdout.strip(), "")
+            self.assertIn("hook skipped", r.stderr)
+
+    def test_a_quoted_false_turns_the_stop_check_off(self):
+        self.write(".agent-kit/project.md", (self.repo / ".agent-kit/project.md").read_text()
+                   .replace("language: en", 'language: en\nmemory_stop_check: "false"'))
+        self.new("sync", SYNC)
+        self.assertIsNone(self.hook("stop"))
 
     def test_profile_can_turn_the_stop_check_off(self):
         self.write(".agent-kit/project.md", (self.repo / ".agent-kit/project.md").read_text()

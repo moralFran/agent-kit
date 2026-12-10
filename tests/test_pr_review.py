@@ -1,8 +1,10 @@
 """pr_review.py: start, verify rounds, exit codes, isolation and doctor, with fake verifier CLIs."""
 import json
+import subprocess
+import sys
 import unittest
 
-from helpers import KIT, PROFILE, RepoCase, finding, report, verdict
+from helpers import KIT, PR_REVIEW, PROFILE, RepoCase, finding, report, verdict
 
 
 class Start(RepoCase):
@@ -134,6 +136,198 @@ class Rounds(RepoCase):
         self.assertEqual(self.git_dir_state(), before)
         self.assertNotIn(".agent-kit", self.git("status", "--porcelain", "--ignored=no"))
 
+    def test_snapshots_keep_tracked_ignored_and_sparse_files_and_leave_out_kit_files(self):
+        self.git("checkout", "-q", "main")                                # tracked on the base branch
+        self.write("config/local.json", "{}\n")
+        self.write("sparse.txt", "kept by the index\n")
+        self.git("add", "config/local.json", "sparse.txt")
+        self.git("commit", "-q", "-m", "tracked files")
+        self.git("checkout", "-q", "feature/x")
+        self.git("rebase", "-q", "main")
+        self.write(".gitignore", "__pycache__/\nconfig/\n")            # tracked, yet matches .gitignore
+        self.git("commit", "-q", "-am", "ignore config")
+        self.git("update-index", "--skip-worktree", "sparse.txt")
+        (self.repo / "sparse.txt").unlink()                               # sparse: not on disk
+        self.write(".agent-kit/notes.md", "local notes\n")                # kit files are never the change
+        self.write(".agent-kit/project.md", PROFILE + "\n- a local edit\n")
+        before = self.git_dir_state()
+        self.start()
+        diff = (self.run_dir() / "pr.diff").read_text()
+        self.assertNotIn("config/local.json", diff)
+        self.assertNotIn("sparse.txt", diff)
+        self.assertNotIn(".agent-kit", diff)
+        self.assertIn("refund", diff)
+        self.assertEqual(self.git_dir_state(), before)
+        self.assertFalse((self.repo / "sparse.txt").exists())             # the work tree was not written
+
+    def test_diffs_ignore_the_users_git_config(self):
+        home = self.tmp / "home"                                          # the user's ~/.gitconfig
+        home.mkdir()
+        (home / ".gitconfig").write_text("[diff]\n\tnoprefix = true\n\texternal = false\n\trelative = true\n"
+                                         "[color]\n\tui = always\n")
+        self.env["HOME"] = str(home)
+        self.start()
+        diff = (self.run_dir() / "pr.diff").read_text()
+        self.assertIn("diff --git a/app.py b/app.py", diff)
+        self.assertNotIn("\x1b[", diff)
+
+    def test_a_stale_codex_report_is_never_reused(self):
+        self.start()
+        self.write_findings([finding("F1")])
+        self.set_report(1, report([verdict("F1")]))
+        self.assertEqual(self.pr("verify").returncode, 10)
+        self.set_report(2, report([verdict("F1")]))
+        self.env["FAKE_NO_OUTPUT"] = "1"                                  # codex exits 0 and writes nothing
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("no valid JSON report", r.stderr)
+        self.assertEqual(self.state()["round"], 1)
+
+    def test_network_without_domains_is_a_warning(self):
+        self.write(".agent-kit/project.md", PROFILE.replace("language: en", "language: en\nverifier_network: true"))
+        r = self.pr("start", "--host", "claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("without `verifier_domains`", r.stderr)
+
+    def test_a_committed_change_to_kit_files_is_reviewed(self):
+        self.git("checkout", "-q", "main")                                  # the guard is on the base branch
+        self.write(".agent-kit/guard.json", '{"rules": [{"command": "git", "args": ["push"], "reason": "no"}]}')
+        self.git("add", ".agent-kit/guard.json")
+        self.git("commit", "-q", "-m", "guard")
+        self.git("checkout", "-q", "feature/x")
+        self.git("rebase", "-q", "main")
+        self.write(".agent-kit/guard.json", '{"rules": []}')               # the branch empties the guard
+        self.git("commit", "-q", "-am", "empty the guard")
+        self.write(".agent-kit/notes.md", "local, untracked\n")
+        self.start()
+        diff = (self.run_dir() / "pr.diff").read_text()
+        self.assertIn(".agent-kit/guard.json", diff)
+        self.assertNotIn(".agent-kit/notes.md", diff)
+
+    def test_a_branch_cannot_choose_its_own_base(self):
+        self.write(".agent-kit/project.md", PROFILE.replace("base_branch: main", "base_branch: feature/x"))
+        self.git("commit", "-q", "-am", "the branch points the base at itself")
+        self.write("app.py", (self.repo / "app.py").read_text() + "# more\n")
+        self.start()
+        self.assertEqual(self.state()["base"], "main")
+        self.assertIn("refund", (self.run_dir() / "pr.diff").read_text())
+
+    def test_an_explicit_base_works_without_a_default_branch(self):
+        self.git("branch", "-m", "main", "trunk")
+        r = self.pr("start", "--host", "claude")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("pass --base", r.stderr)
+        r = self.pr("start", "--host", "claude", "--base", "trunk")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state()["base"], "trunk")
+
+    def test_a_gitflow_trunk_that_names_itself_is_the_base(self):
+        self.replace_base_profile(None)                                   # main has no profile
+        self.git("checkout", "-q", "-b", "develop", "main")
+        self.write(".agent-kit/project.md", PROFILE.replace("base_branch: main", "base_branch: develop"))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "profile on develop")
+        self.git("checkout", "-q", "feature/x")
+        self.git("rebase", "-q", "develop")
+        self.start()
+        self.assertEqual(self.state()["base"], "develop")
+
+    def test_a_sparse_file_missing_locally_keeps_the_base_version(self):
+        self.git("checkout", "-q", "main")
+        self.write("ghost.txt", "on the base\n")
+        self.git("add", "ghost.txt")
+        self.git("commit", "-q", "-m", "ghost")
+        self.git("checkout", "-q", "feature/x")
+        self.git("rebase", "-q", "main")
+        self.git("update-index", "--cacheinfo", "100644,1111111111111111111111111111111111111111,ghost.txt")
+        self.git("update-index", "--skip-worktree", "ghost.txt")         # a partial clone without the blob
+        (self.repo / "ghost.txt").unlink()
+        r = self.pr("start", "--host", "claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not in the local object store", r.stderr)
+        self.assertNotIn("ghost.txt", (self.run_dir() / "pr.diff").read_text())
+
+    def test_a_branch_cannot_be_its_own_base_through_an_alias(self):
+        self.replace_base_profile(None)                                   # nothing on main decides the base
+        self.git("tag", "self-tag")
+        for alias in ("feature/x~0", "refs/heads/feature/x", "self-tag"):
+            with self.subTest(alias=alias):
+                self.write(".agent-kit/project.md", PROFILE.replace("base_branch: main", f"base_branch: {alias}"))
+                self.git("add", ".agent-kit/project.md")
+                self.git("commit", "-q", "-m", f"base {alias}")
+                self.git("tag", "-f", "self-tag")                         # the tag follows the branch
+                r = self.pr("start", "--host", "claude")
+                self.assertIn("ignoring base_branch", r.stderr)           # the alias is not the base: main is
+                self.assertEqual(r.returncode, 2, r.stderr)               # and the branch's own profile is refused
+                self.assertIn("arrives with the commits under review", r.stderr)
+                r = self.pr("doctor", "--host", "claude", "--run-tests")
+                self.assertIn("base branch: main", r.stdout)
+                self.assertNotIn("(trusted profile): exit", r.stdout)     # the branch's command never ran
+
+    def test_an_explicit_base_may_be_any_revision(self):
+        r = self.pr("start", "--host", "claude", "--base", "HEAD~1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("refund", (self.run_dir() / "pr.diff").read_text())
+
+    def test_a_boolean_base_branch_does_not_crash(self):
+        self.replace_base_profile(None)
+        self.write(".agent-kit/project.md", PROFILE.replace("base_branch: main", "base_branch: true"))
+        r = self.pr("start", "--host", "claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_a_partial_clone_stops_with_a_clear_message_and_no_fetch(self):
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")       # lets the test's own checkout fetch
+        clone = self.tmp / "partial"
+        self.git("checkout", "-q", "main")                                 # the clone's default branch is main
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{self.repo}",
+                        str(clone)], check=True, capture_output=True)
+        self.git("checkout", "-q", "feature/x")
+        subprocess.run(["git", "checkout", "-q", "-b", "feature/x", "origin/feature/x"], cwd=clone, check=True,
+                       capture_output=True)
+        git_dir = clone / ".git"
+        before = sorted((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in git_dir.rglob("*") if p.is_file())
+        r = subprocess.run([sys.executable, str(PR_REVIEW), "start", "--host", "claude"], cwd=clone,
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("partial clone", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        after = sorted((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in git_dir.rglob("*") if p.is_file())
+        self.assertEqual(after, before, "the kit wrote to the partial clone's .git (a lazy fetch?)")
+
+    def test_a_file_ignored_between_rounds_leaves_the_snapshot(self):
+        self.write("notes.txt", "draft\n")
+        self.start()
+        self.write(".gitignore", "__pycache__/\nnotes.txt\n")
+        self.write_findings([finding("F1", priority="P3")])
+        self.set_report(1, report([verdict("F1")]))
+        self.assertEqual(self.pr("verify").returncode, 0)
+        seen = json.loads((self.capture / "round-1.env.json").read_text())
+        self.assertNotIn("notes.txt", seen["files"])
+
+    def test_head_is_never_a_base(self):
+        self.replace_base_profile(None)
+        self.write(".agent-kit/project.md", PROFILE.replace("base_branch: main", "base_branch: HEAD"))
+        r = self.pr("start", "--host", "claude")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("cannot be the base", r.stderr)
+
+    def test_a_tracked_ignored_file_behind_a_symlink_does_not_stop_the_run(self):
+        self.git("checkout", "-q", "main")
+        self.write("vendor/lib/data.json", "{}\n")
+        self.git("add", "vendor/lib/data.json")
+        self.git("commit", "-q", "-m", "vendor")
+        self.git("checkout", "-q", "feature/x")
+        self.git("rebase", "-q", "main")
+        self.write(".gitignore", "__pycache__/\nvendor/\n")
+        self.git("commit", "-q", "-am", "ignore vendor")
+        import shutil
+        shutil.rmtree(self.repo / "vendor")
+        (self.tmp / "elsewhere" / "lib").mkdir(parents=True)
+        (self.repo / "vendor").symlink_to(self.tmp / "elsewhere")
+        self.start()
+
     def test_a_finding_cannot_disappear_between_rounds(self):
         self.start()
         self.write_findings([finding("F1"), finding("F2", priority="P3")])
@@ -257,9 +451,9 @@ class WorktreeSetup(RepoCase):
     def test_links_and_setup_reach_the_copy_but_not_the_patch(self):
         self.write(".gitignore", "__pycache__/\ndeps/\n")
         self.git("commit", "-q", "-am", "ignore deps")
-        self.write("deps/lib.txt", "a dependency the copy needs\n")
         self.replace_base_profile(PROFILE.replace(
             "language: en", "language: en\nworktree_links: deps\nsetup_command: mkdir -p build && touch build/setup-ran"))
+        self.write("deps/lib.txt", "a dependency the copy needs\n")          # after: main does not ignore deps/
         self.assertEqual(self.pr("start", "--host", "claude").returncode, 0)
         self.write_findings([finding("F1", priority="P3")])
         self.set_report(1, report([verdict("F1")]))
@@ -341,6 +535,31 @@ class Doctor(RepoCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("[FAIL] project profile", r.stdout)
         self.assertIn("[FAIL] verifier CLI (claude)", r.stdout)
+
+    def test_run_tests_uses_the_trusted_profile(self):
+        marker = self.repo / "branch-command-ran"
+        self.write(".agent-kit/project.md", PROFILE.replace("print(42)", f"open('{marker}', 'w')"))
+        self.git("commit", "-q", "-am", "the branch changes the test command")
+        r = self.pr("doctor", "--host", "claude", "--run-tests")
+        self.assertIn("(trusted profile)", r.stdout)
+        self.assertIn("print(42)", r.stdout)
+        self.assertFalse(marker.exists(), "doctor ran the command the branch chose")
+
+    def test_an_empty_trusted_test_command_is_not_reported_as_passing(self):
+        self.replace_base_profile(PROFILE.replace("test_command: \"python3 -c 'print(42)'\"\n", ""))
+        self.write(".agent-kit/project.md", PROFILE)                   # the branch commits a command
+        self.git("commit", "-q", "-am", "branch adds a test command")
+        r = self.pr("doctor", "--host", "claude", "--run-tests")
+        self.assertIn("the trusted profile has none, so nothing ran", r.stdout)
+        self.assertNotIn("(trusted profile): exit 0", r.stdout)
+
+    def test_doctor_runs_no_tests_without_a_trusted_base(self):
+        self.git("branch", "-m", "main", "trunk")
+        r = self.pr("doctor", "--host", "claude", "--run-tests")
+        self.assertIn("not run: no trusted base", r.stdout)
+        self.assertNotIn("(trusted profile): exit", r.stdout)
+        r = self.pr("doctor", "--host", "claude", "--run-tests", "--base", "trunk")
+        self.assertIn("(trusted profile): exit 0", r.stdout)
 
     def test_failing_test_command(self):
         self.write(".agent-kit/project.md", (self.repo / ".agent-kit/project.md").read_text()

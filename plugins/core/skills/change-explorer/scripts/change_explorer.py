@@ -51,11 +51,7 @@ def range_of(root, args):
         return base, head, kind, title, args.commit
     head_ref = args.head or "HEAD"
     head = git("rev-parse", head_ref, cwd=root)
-    meta = {}
-    p = root / ".agent-kit" / "project.md"
-    if p.exists():
-        meta, _ = xv.parse_profile(p)
-    base_ref = xv.resolve_ref(root, args.base or meta.get("base_branch") or xv.default_base(root))
+    base_ref = xv.trusted_base(root, args.base, head=head_ref)
     base = git("merge-base", base_ref, head, cwd=root)
     branch = git("rev-parse", "--abbrev-ref", head_ref, cwd=root)
     title = args.title or (git("log", "-1", "--format=%s", head, cwd=root) if branch == "HEAD" else branch)
@@ -168,10 +164,10 @@ def facts(args):
     root = xv.repo_root()
     xv.runs_dir(root)                                    # the runs folder ignores itself; .git is never written
     base, head, kind, title, label = range_of(root, args)
-    numstat = git("diff", "--numstat", "-M", base, head, cwd=root)
+    numstat = git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, "--numstat", "-M", base, head, cwd=root)
     status = dict((line.split("\t")[-1], line.split("\t")[0][0])
-                  for line in git("diff", "--name-status", "-M", base, head, cwd=root).splitlines() if line)
-    diff_files = parse_diff(git("diff", "-M", "--unified=3", base, head, cwd=root))
+                  for line in git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, "--name-status", "-M", base, head, cwd=root).splitlines() if line)
+    diff_files = parse_diff(git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, "-M", "--unified=3", base, head, cwd=root))
     files, budget = [], MAX_TOTAL_LINES
     for i, line in enumerate(l for l in numstat.splitlines() if l):
         add, dele, path = line.split("\t", 2)
@@ -206,8 +202,7 @@ def facts(args):
                for c in git("log", "--format=%h\x1f%an\x1f%ad\x1f%s", "--date=short", f"{base}..{head}",
                             cwd=root).splitlines() if c]
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40] or "change"
-    d = root / ".agent-kit" / "runs" / f"explorer-{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
-    d.mkdir(parents=True)
+    d = xv.new_run_dir(root, f"explorer-{slug}")
     data = {"repo": root.name, "title": title, "label": label, "kind": kind, "base": base, "head": head,
             "generated": time.strftime("%Y-%m-%d %H:%M %z"), "commits": commits, "files": files,
             "deps": {"nodes": [{"path": p, "changed": p in changed,
@@ -258,19 +253,50 @@ def validate(root, data, a):
         elif not isinstance(c.get("line"), int) or not 1 <= c["line"] <= max(n, 1):
             errs.append(f"{where}: line {c.get('line')} is outside {c['file']} (1..{n})")
 
+    if not isinstance(a, dict):
+        die("analysis.json must be a JSON object")
     for k in ("summary", "model", "tool"):
         if not isinstance(a.get(k), str) or not a.get(k).strip():
             errs.append(f"`{k}`: required text")
-    if len(a.get("summary", "")) > 900:
+    if isinstance(a.get("summary"), str) and len(a["summary"]) > 900:
         errs.append("`summary`: over 900 characters; move detail into `interpretation`")
     flows = a.get("flows")
     if not isinstance(flows, list) or not flows:
         errs.append("`flows`: at least one flow")
         flows = []
+    for key in ("risks", "checks"):
+        if not isinstance(a.get(key, []), list) or not all(isinstance(x, dict) for x in a.get(key, [])):
+            errs.append(f"`{key}`: a list of objects")
+            a[key] = []
     for fi, fl in enumerate(flows):
+        if not isinstance(fl, dict):
+            errs.append(f"flows[{fi}]: must be an object")
+            continue
+        if not isinstance(fl.get("nodes"), list) or not fl["nodes"]:
+            errs.append(f"flows[{fi}].nodes: at least one node")      # render reads fl['nodes']
+            continue
+        if not isinstance(fl.get("edges", []), list):
+            errs.append(f"flows[{fi}].edges: must be a list")
+            fl["edges"] = []
         ids = set()
-        for ni, n in enumerate(fl.get("nodes", [])):
+        for ni, n in enumerate(fl["nodes"]):
             w = f"flows[{fi}].nodes[{ni}]"
+            if not isinstance(n, dict):
+                errs.append(f"{w}: must be an object")
+                continue
+            if not isinstance(n.get("id"), str):
+                errs.append(f"{w}.id: must be text")                   # ids are compared and hashed below
+                continue
+            for lk in ("files", "evidence"):
+                items = n.get(lk, [])
+                want = str if lk == "files" else dict
+                if isinstance(items, list) and not all(isinstance(x, want) for x in items):
+                    errs.append(f"{w}.{lk}: every entry must be {'text' if want is str else 'an object'}")
+                    n[lk] = [x for x in items if isinstance(x, want)]
+            for lk in ("files", "evidence"):
+                if not isinstance(n.get(lk, []), list):
+                    errs.append(f"{w}.{lk}: must be a list")
+                    n[lk] = []
             for k in ("id", "label", "role"):
                 if not isinstance(n.get(k), str) or not n[k].strip():
                     errs.append(f"{w}.{k}: required")
@@ -285,14 +311,22 @@ def validate(root, data, a):
             for ci, c in enumerate(n.get("evidence", [])):
                 check_cite(c, f"{w}.evidence[{ci}]")
         for ei, e in enumerate(fl.get("edges", [])):
-            if e.get("from") not in ids or e.get("to") not in ids:
+            if not isinstance(e, dict):
+                errs.append(f"flows[{fi}].edges[{ei}]: must be an object")
+                continue
+            if not isinstance(e.get("from"), str) or not isinstance(e.get("to"), str) or \
+                    e["from"] not in ids or e["to"] not in ids:
                 errs.append(f"flows[{fi}].edges[{ei}]: from/to must be node ids of this flow")
         if not isinstance(fl.get("title"), str) or not fl.get("title"):
             errs.append(f"flows[{fi}].title: required")
     for ri, r in enumerate(a.get("risks", [])):
         if r.get("priority") not in xv.PRIOS:
             errs.append(f"risks[{ri}].priority: {r.get('priority')!r} is not one of {xv.PRIOS}")
-        for ci, c in enumerate(r.get("evidence", [])):
+        evidence = r.get("evidence", [])
+        if not isinstance(evidence, list):
+            errs.append(f"risks[{ri}].evidence: must be a list")
+            continue
+        for ci, c in enumerate(evidence):
             check_cite(c, f"risks[{ri}].evidence[{ci}]")
     for ci, c in enumerate(a.get("checks", [])):
         if c.get("where") not in CHECK_WHERE:

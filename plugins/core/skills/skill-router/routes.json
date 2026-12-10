@@ -4,57 +4,151 @@
     {
       "skill": "pr-review",
       "use": "review a PR, branch or local changes, verified by the other vendor",
-      "names": ["pr-review", "review", "revisão", "revisao"],
-      "match": ["\\b(code[- ]?)?review\\b", "\\brevis(a|e|ar|ão|ao|ões|oes)\\b", "\\bpull request\\b", "\\bmerge request\\b", "\\bPR\\b", "\\bpr ?#?\\d+"]
+      "names": [
+        "pr-review",
+        "review",
+        "revisão",
+        "revisao"
+      ],
+      "match": [
+        "\\bcode[- ]?review\\b",
+        "\\brevis(e|a|ar|ão|ao)\\b.{0,15}\\b(de |do |da )?c[oó]digo\\b",
+        "\\b(revis(a|e|ar|ão|ao)|review|reviews)\\b.{0,40}\\b(pr|pull request|merge request|branch|diff|mudan[cç]as|altera[cç][oõ]es|changes|commit)\\b"
+      ]
     },
     {
       "skill": "bug-fix",
       "use": "fix a reported bug: failing test first, then the fix, proven by the other vendor",
-      "names": ["bug-fix", "bugfix"],
-      "match": ["\\bbugs?\\b", "\\b(quebr(ou|ado|ada|ando)|falh(a|ou|ando)|crash(a|ou|ing|es)?)\\b", "\\b(exception|exce[cç][aã]o|stack ?trace|traceback)\\b", "\\bn[aã]o (est[aá] )?funciona", "\\b(doesn'?t|does not|isn'?t|is not) working\\b", "\\bbroken\\b", "\\bregress(ion|ão|ao)\\b", "\\b(erro|error)s?\\b"]
+      "names": [
+        "bug-fix",
+        "bugfix"
+      ],
+      "match": [
+        "\\b(corrij(a|am|o)|corrig(e|ir|i|imos)|consert(a|ar|e|em)|arrum(a|ar|e)|fix(ar|a|e|es|ed|ing)?|resolv(e|er|a))\\b.{0,40}\\b(bugs?|erros?|errors?|falh(a|as|ou|ando|aram)|crash(es|ed|ing|ou|ando|ar|a)?|exce[cç](ão|ões|ao|oes)|exceptions?)(?![\\w])",
+        "\\b(bugs?|erros?|errors?|falh(a|as|ou|ando|aram)|crash(es|ed|ing|ou|ando|ar|a)?|exce[cç](ão|ões|ao|oes)|exceptions?)(?![\\w]).{0,60}\\b(corrij(a|am|o)|corrig(e|ir|i|imos)|consert(a|ar|e|em)|arrum(a|ar|e)|fix(ar|a|e|es|ed|ing)?|resolv(e|er|a))",
+        "\\bn[aã]o (est[aá] |t[aá] )?funcion(a|ando|ou|am)\\b",
+        "\\b(parou|pararam) de funcionar\\b",
+        "\\b(stopped|stops) working\\b",
+        "\\b(doesn'?t|does not|isn'?t|is not) working\\b",
+        "\\bis broken\\b",
+        "\\b(est[aá]|t[aá]|ficou) quebrad[oa]\\b",
+        "\\bquebrou\\b",
+        "\\b(stack ?trace|traceback)\\b"
+      ]
     },
     {
       "skill": "spec-first",
       "use": "build a feature or change: agree a spec, get approval, then implement",
-      "names": ["spec-first", "spec"],
-      "match": ["\\b(feature|funcionalidade)s?\\b", "\\bspecs?\\b", "\\bespecifica[cç][aã]o\\b", "\\brequisitos?\\b", "\\b(implement(a|ar|e|ing)?)\\b", "\\b(nova|novo) (tela|endpoint|fluxo|p[aá]gina|recurso)\\b", "\\bnew (screen|endpoint|flow|page)\\b"]
+      "names": [
+        "spec-first",
+        "spec"
+      ],
+      "match": [
+        "\\b(nova|novo|new) (feature|funcionalidade|tela|screen|endpoint|fluxo|flow|p[aá]gina|page|recurso)\\b",
+        "\\b(implement(a|ar|e|ing)?|adiciona(r)?|cria(r)?|add|build|constr[oó]i)\\b.{0,30}\\b(feature|funcionalidade|endpoint)\\b",
+        "\\b(spec|especifica[cç][aã]o)\\b.{0,40}\\b(aprova|approve|escrev|write|cri(a|ar)|create)",
+        "\\b(crit[eé]rios? de aceite|acceptance criteria)\\b"
+      ]
     },
     {
       "skill": "change-explorer",
       "use": "an interactive HTML of a PR or commit: flows, dependencies, risks",
-      "names": ["change-explorer", "explorer"],
-      "match": ["\\bchange[- ]explorer\\b", "\\b(fluxos|flows) (afetados|affected)\\b", "\\baffected flows\\b", "\\bhtml interativo\\b", "\\binteractive html\\b", "\\b(o que|what) (mudou|changed)\\b", "\\bimpact(o|os|ed)? (d[aeo]ss[ae]|of this|of the) (pr|commit|mudan[cç]a|change)\\b"]
+      "names": [
+        "change-explorer",
+        "explorer"
+      ],
+      "match": [
+        "\\bchange[- ]explorer\\b",
+        "\\b(fluxos|flows) (afetados|affected)\\b",
+        "\\baffected flows\\b",
+        "\\bhtml interativo\\b",
+        "\\binteractive html\\b",
+        "\\b(o que|what) (mudou|changed)\\b",
+        "\\bimpact(o|os|ed)? (d[aeo]ss[ae]|of this|of the) (pr|commit|mudan[cç]a|change)\\b"
+      ]
     },
     {
       "skill": "project-memory",
       "use": "shared memory: claim work, record a learning, write or take a handoff",
-      "names": ["project-memory", "memória", "memoria", "memory"],
-      "match": ["\\bhand ?offs?\\b", "\\bsync\\.md\\b", "\\blearnings?\\b", "\\baprendizad", "\\bmem[oó]ria do projeto\\b", "\\bproject memory\\b", "\\bcontinu(a|ar|e)\\b.*\\b(outr[oa]|other) (agente|modelo|agent|model)\\b", "\\bde onde (parou|paramos)\\b", "\\bwhere (it|we|they) left off\\b"]
+      "names": [
+        "project-memory",
+        "memória",
+        "memoria",
+        "memory"
+      ],
+      "match": [
+        "\\bhand ?offs?\\b",
+        "\\bsync\\.md\\b",
+        "\\blearnings?\\.md\\b",
+        "\\bmem[oó]ria do projeto\\b",
+        "\\bproject memory\\b",
+        "\\b(registr|anot|salv|coloc|add|grav)\\w*\\b.{0,30}\\b(learnings?|aprendizad\\w*)\\b",
+        "\\bcontinu(a|ar|e)\\b.*\\b(outr[oa]|other) (agente|modelo|agent|model)\\b",
+        "\\bde onde (parou|paramos)\\b",
+        "\\bwhere (it|we|they) left off\\b"
+      ]
     },
     {
       "skill": "promote-learnings",
       "use": "turn recurring learnings into tests, lint rules or hooks",
-      "names": ["promote-learnings"],
-      "match": ["\\bpromo(te|ver|ve)\\b.*\\b(learnings?|aprendizados?|regras?|rules?)\\b"]
+      "names": [
+        "promote-learnings"
+      ],
+      "match": [
+        "\\bpromo(te|ver|ve)\\b.*\\b(learnings?|aprendizados?|regras?|rules?)\\b"
+      ]
     },
     {
       "skill": "command-guard",
       "use": "block commands a repository forbids, before they run",
-      "names": ["command-guard", "guard"],
-      "match": ["\\bguardrails?\\b", "\\bcommand[- ]guard\\b", "\\bbloque(ar|ia|ie)\\b.*\\b(comando|command|deploy|push|git)\\b", "\\bnunca (rodar|executar|deixar|fazer)\\b", "\\bnever (run|push|deploy|commit)\\b"]
+      "names": [
+        "command-guard",
+        "guard"
+      ],
+      "match": [
+        "\\bcommand[- ]guard\\b",
+        "\\bguardrails?\\b.{0,40}\\b(comando|command|deploy|push|git|bloque|block)",
+        "\\b(bloque(ar|ia|ie)|block)\\b.{0,30}\\b(comando|command|deploy|push|git)\\b",
+        "\\bnunca (rodar|executar|deixar)\\b.{0,30}\\b(comando|deploy|push|git)\\b",
+        "\\bnever (run|push|deploy|commit)\\b"
+      ]
     },
     {
       "skill": "project-profile",
       "use": "create or update .agent-kit/project.md, the rules the kit's flows follow",
-      "names": ["project-profile", "profile", "perfil"],
-      "match": ["\\bproject\\.md\\b", "\\bperfil do (projeto|repo|reposit[oó]rio)\\b", "\\bproject profile\\b", "\\b(instal(a|ar)|set ?up|configur(a|ar))\\b.*\\bagent-kit\\b"]
+      "names": [
+        "project-profile",
+        "profile",
+        "perfil"
+      ],
+      "match": [
+        "\\bproject\\.md\\b",
+        "\\bperfil do (projeto|repo|reposit[oó]rio)\\b",
+        "\\bproject profile\\b",
+        "\\b(instal(a|ar)|set ?up|configur(a|ar))\\b.*\\bagent-kit\\b"
+      ]
     },
     {
       "skill": "unslop",
       "use": "rewrite a text so it is clear, direct and short",
-      "names": ["unslop"],
-      "match": ["\\bunslop\\b", "\\breescrev(e|a|er)\\b", "\\brewrite\\b", "\\b(mais )?(claro|curto|direto)\\b.*\\btexto\\b", "\\btexto\\b.*\\b(mais )?(claro|curto|direto)\\b", "\\btighten (the|this) (text|wording|copy)\\b"]
+      "names": [
+        "unslop"
+      ],
+      "match": [
+        "\\bunslop\\b",
+        "\\breescrev(e|a|er)\\b",
+        "\\brewrite\\b",
+        "\\b(mais )?(claro|curto|direto)\\b.*\\btexto\\b",
+        "\\btexto\\b.*\\b(mais )?(claro|curto|direto)\\b",
+        "\\btighten (the|this) (text|wording|copy)\\b"
+      ]
     }
   ],
-  "opt_out": ["\\b(sem|without|no|skip|pula|pular) (as |the |any |nenhuma )?(skills?|fluxos?|workflows?)\\b", "\\bn[aã]o (use|usa|usar|precisa( de)?|quero) (as |a |de |nenhuma |o )?(skills?|fluxos?|workflows?)\\b", "\\b(don'?t|do not) (use|run|need) (the |any |a )?(skills?|workflows?)\\b", "\\bjust do it\\b", "\\bs[oó] faz\\b"]
+  "opt_out": [
+    "\\b(sem|without|no|skip|pula|pular) (as |the |any |nenhuma )?(skills?|fluxos?|workflows?)\\b",
+    "\\bn[aã]o (use|usa|usar|precisa( de)?|quero) (as |a |de |nenhuma |o )?(skills?|fluxos?|workflows?)\\b",
+    "\\b(don'?t|do not) (use|run|need) (the |any |a )?(skills?|workflows?)\\b",
+    "\\bjust do it\\b",
+    "\\bs[oó] faz\\b"
+  ]
 }

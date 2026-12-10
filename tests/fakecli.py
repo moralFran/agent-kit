@@ -7,6 +7,7 @@ Controlled by environment variables:
   FAKE_REPORTS=DIR    DIR/round-N.json is the report returned in round N (N read from the prompt)
   FAKE_CAPTURE=DIR    copy of .verify-input/ saved as DIR/round-N/, plus DIR/round-N.env.json
   FAKE_WRITE_FILE=1   the verifier also writes tests/test_from_verifier.py in its working copy
+  FAKE_NO_OUTPUT=1    codex exits 0 without writing its -o report
 """
 import json
 import os
@@ -56,6 +57,7 @@ if os.environ.get("FAKE_WRITE_FILE"):
     (workdir / "tests" / "test_from_verifier.py").write_text("def test_written_by_verifier():\n    assert True\n")
 
 if name == "codex":
-    Path(args[args.index("-o") + 1]).write_text(json.dumps(report))
+    if not os.environ.get("FAKE_NO_OUTPUT"):
+        Path(args[args.index("-o") + 1]).write_text(json.dumps(report))
 else:
     print(json.dumps({"type": "result", "is_error": False, "structured_output": report}))

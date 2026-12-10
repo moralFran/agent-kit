@@ -5,6 +5,7 @@
     router.py hook subagent-start    the same for a subagent, plus the reminder to follow the repository's rules
     router.py hook prompt            per prompt: the skills that fit it, or a one-line reminder (hook JSON on stdin)
     router.py check "<prompt>"       show what the prompt hook would say
+    router.py measure PROMPTS.json   how often each skill fires on a JSON list of real prompts, with every hit
 
 The user opts out per request ("sem skill", "no skills", "sem pr-review") or per repository (`skill_routing: false` in
 .agent-kit/project.md). The router is a hint, not a control: on any error it says nothing and lets the prompt through.
@@ -18,6 +19,8 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
 SKILLS = SKILL.parent
+sys.path.insert(0, str(SKILLS.parent / "lib"))
+import xvendor as xv  # noqa: E402  (shared profile parser)
 ROUTES = json.loads((SKILL / "routes.json").read_text())
 NEGATION = r"(sem|without|no|skip|pula|pular|n[aã]o (precisa|quero|use|usa|usar)( de| do| da| o| a)?)"
 
@@ -38,8 +41,7 @@ def repo_root(cwd):
 
 
 def routing_off(root):
-    p = root / ".agent-kit" / "project.md"
-    return p.exists() and re.search(r"^skill_routing:\s*false\s*$", p.read_text(), re.M) is not None
+    return xv.profile_flag(root, "skill_routing") is False
 
 
 def description(skill_dir):
@@ -131,6 +133,28 @@ def main():
         return
     if len(sys.argv) >= 3 and sys.argv[1] == "check":
         print(prompt_text(" ".join(sys.argv[2:])) or "(opted out: nothing added)")
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "measure":
+        prompts = json.loads(Path(sys.argv[2]).read_text())
+        if not isinstance(prompts, list):
+            print("measure: the file must hold a JSON list of prompt strings", file=sys.stderr)
+            sys.exit(2)
+        skipped = sum(1 for p in prompts if not isinstance(p, str))
+        prompts = [p for p in prompts if isinstance(p, str)]
+        hits, fired_ids = {}, set()
+        for n, p in enumerate(prompts):                         # counted per prompt, so repeats count each time
+            if not opted_out(p):
+                for r in matches(p):
+                    hits.setdefault(r["skill"], []).append(p)
+                    fired_ids.add(n)
+        fired = len(fired_ids)
+        if skipped:
+            print(f"measure: skipped {skipped} entr{'y' if skipped == 1 else 'ies'} that are not strings")
+        print(f"{len(prompts)} prompts; {fired} ({100 * fired / max(len(prompts), 1):.0f}%) name a skill")
+        for skill, ps in sorted(hits.items(), key=lambda x: -len(x[1])):
+            print(f"\n{skill} ({len(ps)}):")
+            for p in ps:
+                print(f"  - {' '.join(p.split())[:160]}")
         return
     if len(sys.argv) == 2 and sys.argv[1] == "catalog":
         print(session_text())
