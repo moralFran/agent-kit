@@ -53,13 +53,20 @@ git clone https://github.com/moralFran/agent-kit ~/agent-kit
 ```
 
 **Claude Code**
+
+Register the marketplace, then choose one of the two scopes.
 ```
 claude plugin marketplace add ~/agent-kit
-claude plugin install core@agent-kit                    # every repository (user scope)
-claude plugin install kit-dev@agent-kit                 # only if you will edit the kit
-cd ~/some-repo && claude plugin install <plugin>@agent-kit --scope local    # only this repository, not committed
 ```
-Claude Code reads a local marketplace in place: edits apply on the next session or after `/reload-plugins`. A
+Only one repository (the plugin and its hooks stay off everywhere else; nothing is committed):
+```
+cd ~/some-repo && claude plugin install core@agent-kit --scope local
+```
+Or every repository on this machine:
+```
+claude plugin install core@agent-kit
+```
+Add `kit-dev@agent-kit` the same way only if you will edit the kit. Claude Code reads a local marketplace in place: edits apply on the next session or after `/reload-plugins`. A
 session that started before the install does not have the plugin's hooks; start a new one and check `/hooks`.
 
 **Codex**
@@ -68,9 +75,14 @@ codex plugin marketplace add ~/agent-kit
 codex plugin add core@agent-kit
 python3 ~/agent-kit/scripts/kit codex-agents            # only when a plugin has agents: copies them to ~/.codex/agents
 ```
-Then approve the hooks: run `codex`, type `/hooks`, and press `t` in the event list (it approves every pending
-hook). Codex installs a copy of the plugin, so after each update of the kit run `codex plugin add core@agent-kit`
-again and approve again. What happens while a hook waits for approval:
+Then approve the hooks, one by one: run `codex` and type `/hooks`. Open each event that lists a pending hook from
+`core@agent-kit`, highlight the hook, check that its source is `core@agent-kit` and that its command is the one in
+[`hooks.json`](plugins/core/hooks/hooks.json), and press `t`. There are seven: two at session start, two at subagent
+start, and one each for requests, shell commands and stop. Pressing `t` in the list of events instead approves every
+pending hook at once, those of other plugins included.
+
+Codex installs a copy of the plugin, so after each update of the kit run `codex plugin add core@agent-kit` again and
+approve again. What happens while a hook waits for approval:
 
 | Case | What Codex does |
 |---|---|
@@ -78,6 +90,23 @@ again and approve again. What happens while a hook waits for approval:
 | Update of a hook you approved before | Counts the hook as failed. The guard is registered to block on failure, so every shell command is blocked, even `git status`, until you approve it in `/hooks`. |
 
 Both tools also accept `moralFran/agent-kit` in place of the folder in `marketplace add`.
+
+## What leaves your machine, and what it costs
+
+Read this before using the kit in a repository whose code must not go to a second provider.
+
+- **`verify` (in `pr-review` and `bug-fix`) runs the other vendor's CLI** in a throwaway copy of your repository.
+  That provider receives the diff, the findings or the bug report, the project rules in `.agent-kit/project.md`, and
+  any file its model opens in that copy. Reviewing with Claude Code sends this to OpenAI through Codex; reviewing with
+  Codex sends it to Anthropic through Claude Code.
+- **Each round uses that tool's own login:** its plan quota, or API credits if that is how the tool is set up. A
+  review or a fix takes up to three rounds. For Claude as the verifier, the script removes `ANTHROPIC_API_KEY` and
+  `ANTHROPIC_AUTH_TOKEN`, so the plan login is used unless your settings send Claude elsewhere (an `apiKeyHelper`,
+  Bedrock or Vertex then bill that account).
+- **`doctor --live` makes one small call** to the verifier to prove its login works. Without `--live`, `doctor`
+  calls no model.
+- **Nothing else calls a second provider.** The hooks, `start`, `status`, `change-explorer` and the kit's own tests
+  (`kit test`) run locally. `kit test --live` is the exception: it starts a real session in each tool.
 
 ## First use in a repository
 

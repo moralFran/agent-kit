@@ -46,7 +46,8 @@ the parser cannot read is blocked as a whole; rewrite it more simply.
   - **After an update of the plugin (approved before, now modified):** Codex counts the hook as failed, and because
     it is registered with `"onFailure": "block"`, **every shell command is blocked**, even `git status`, with "This
     hook is configured to block continuation on failure". Seen on this kit's own install after each update.
-  In both cases open `/hooks` and approve it (`t` in the event list approves every pending hook); in the second,
+  In both cases open `/hooks`, enter the event, highlight the hook from `core@agent-kit`, check its command and
+  press `t`. (`t` in the list of events approves every pending hook, other plugins' included.) In the second case
   commands work again right away. `kit test --live` shows whether the guard is running.
 
 ## Write a policy
