@@ -4,5 +4,6 @@
   "description": "General skills, agents and workflows for any repository",
   "author": {
     "name": "Francisco Moral"
-  }
+  },
+  "license": "MIT"
 }

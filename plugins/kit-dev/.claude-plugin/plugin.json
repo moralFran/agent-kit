@@ -4,5 +4,6 @@
   "description": "Tools to add skills, agents, workflows and plugins to this kit",
   "author": {
     "name": "Francisco Moral"
-  }
+  },
+  "license": "MIT"
 }
