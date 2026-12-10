@@ -59,9 +59,32 @@ def load_json(p):
     return json.loads(Path(p).read_text())
 
 
-def dump_json(p, data):
+def own_place(p, what="file"):
+    """`p`, refused unless it is a path inside the kit that reaches its own place: no `..` and no symlink on the way
+    (a linked folder or file would send the write or the removal somewhere else). Every write and removal the kit
+    makes in its own tree goes through write_kit / remove_kit, which call this first."""
+    p = Path(p)
+    try:
+        rel = p.relative_to(ROOT)
+    except ValueError:
+        die(f"{what} is outside the kit: {p}")
+    if ".." in rel.parts or p.resolve() != ROOT / rel:
+        die(f"{what} does not stay in its own place in the kit (a `..` or a symlink on the way): {rel}")
+    return p
+
+
+def write_kit(p, content, what="generated file"):
+    own_place(p, what)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    own_place(p, what).write_text(content, encoding="utf-8")     # again: the folders exist now
+
+
+def remove_kit(p, what="generated file"):
+    own_place(p, what).unlink()
+
+
+def dump_json(p, data):
+    write_kit(p, json.dumps(data, indent=2, ensure_ascii=False) + "\n", "manifest")
 
 
 def frontmatter(path):
@@ -92,6 +115,7 @@ def render(template, name, desc):
 
 
 def plugin_dir(plugin):
+    check_name(plugin, "plugin")
     d = PLUGINS / plugin
     if not (d / ".claude-plugin" / "plugin.json").exists():
         die(f"no plugin '{plugin}' (create it with: kit new plugin {plugin})")
@@ -106,9 +130,9 @@ def new(args):
         d = PLUGINS / args.plugin
         if d.exists():
             die(f"{d} already exists")
+        own_place(d, "plugin folder")
         for sub in ("skills", "agents", "workflows"):
-            (d / sub).mkdir(parents=True)
-            (d / sub / ".gitkeep").touch()
+            write_kit(d / sub / ".gitkeep", "", "plugin folder")
         dump_json(d / ".claude-plugin" / "plugin.json",
                   {"name": args.plugin, "version": "0.1.0", "description": desc,
                    "author": {"name": load_json(CLAUDE_MKT)["owner"]["name"]}})
@@ -129,15 +153,42 @@ def new(args):
             die(f"{target} already exists")
         src = {"skill": TEMPLATES / "skill" / "SKILL.md", "agent": TEMPLATES / "agent.md",
                "workflow": TEMPLATES / "workflow.js"}[args.kind]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(render(src.read_text(), args.name, desc))
+        write_kit(target, render(src.read_text(), args.name, desc), args.kind)
         print(f"created {target.relative_to(ROOT)}")
     build(None)
 
 
 # -------------------------------------------------------------------------------------------------------- build
+def toml_escape(s, keep="\t"):
+    """TOML basic-string escaping: backslash, quote and control characters. Non-ASCII text (accents, emoji) is
+    written as it is; JSON's \\ud83d\\udd0e surrogate escapes are not valid TOML."""
+    out = []
+    for ch in s:
+        if ch in '\\"':
+            out.append("\\" + ch)
+        elif ch in keep:
+            out.append(ch)
+        elif ord(ch) < 0x20 or ord(ch) == 0x7f:
+            out.append({"\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}.get(ch, f"\\u{ord(ch):04x}"))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def toml_str(s):
+    return '"' + toml_escape(str(s)) + '"'
+
+
 def toml_multiline(s):
-    return '"""\n' + s.replace("\\", "\\\\").replace('"', '\\"') + '"""'
+    return '"""\n' + toml_escape(s, keep="\t\n") + '"""'
+
+
+def inside(path, folder, what):
+    """`path`, refused when it resolves outside `folder` (a catalog source or an agent name with ../)."""
+    p, f = path.resolve(), folder.resolve()
+    if p != f and f not in p.parents:
+        die(f"{what} resolves outside {folder.relative_to(ROOT)}: {path}")
+    return path
 
 
 def codex_outputs():
@@ -152,7 +203,7 @@ def codex_outputs():
         entries.append({"name": e["name"], "source": {"source": "local", "path": src},
                         "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
                         "category": e.get("category", "general").capitalize()})
-        d = ROOT / src
+        d = inside(ROOT / src, PLUGINS, f"the source of plugin '{e['name']}'")
         man = load_json(d / ".claude-plugin" / "plugin.json")
         cx = {"name": man["name"], "version": man.get("version", "0.1.0"),
               "description": man.get("description", "")}
@@ -164,14 +215,16 @@ def codex_outputs():
         for a in sorted((d / "agents").glob("*.md")) if (d / "agents").is_dir() else []:
             meta, body = frontmatter(a)
             name = meta.get("name") or a.stem
+            if not NAME_RE.match(str(name)):
+                die(f"agent name '{name}' in {a.relative_to(ROOT)} must be kebab-case (it names the generated file)")
             lines = [f"# {GENERATED}", f"# source: plugins/{e['name']}/agents/{a.name}",
-                     f"name = {json.dumps(name)}", f"description = {json.dumps(meta.get('description', ''))}"]
+                     f"name = {toml_str(name)}", f"description = {toml_str(meta.get('description', ''))}"]
             if meta.get("codex-model"):
-                lines.append(f"model = {json.dumps(meta['codex-model'])}")
+                lines.append(f"model = {toml_str(meta['codex-model'])}")
             if meta.get("codex-effort"):
-                lines.append(f"model_reasoning_effort = {json.dumps(meta['codex-effort'])}")
+                lines.append(f"model_reasoning_effort = {toml_str(meta['codex-effort'])}")
             lines.append(f"developer_instructions = {toml_multiline(body.strip() + chr(10))}")
-            out[d / "codex-agents" / f"{name}.toml"] = "\n".join(lines) + "\n"
+            out[inside(d / "codex-agents" / f"{name}.toml", d, f"agent '{name}'")] = "\n".join(lines) + "\n"
     out[CODEX_MKT] = json.dumps({"name": mkt["name"], "plugins": entries}, indent=2, ensure_ascii=False) + "\n"
     return out
 
@@ -182,17 +235,21 @@ def build(args, check_only=False):
     out = codex_outputs()
     stale = []
     for p, content in out.items():
-        if not p.exists() or p.read_text() != content:
+        own_place(p)                                   # manifests, the catalog and agents alike; `check` too
+        if not p.is_file() or p.read_text(encoding="utf-8") != content:
             stale.append(p)
             if not check_only:
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content)
-    # generated agent files whose source is gone
+                write_kit(p, content)
+    # generated agent files whose source is gone: only files the build itself wrote, in their own place
     for p in PLUGINS.glob("*/codex-agents/*.toml"):
         if p not in out:
+            own_place(p)
+            if GENERATED not in p.read_text(encoding="utf-8", errors="replace"):
+                die(f"{p.relative_to(ROOT)} was not generated by the build and has no source in agents/: move or "
+                    "delete it yourself")
             stale.append(p)
             if not check_only:
-                p.unlink()
+                remove_kit(p)
     if not check_only:
         print(f"build: {len(stale)} file(s) written or removed" if stale else "build: up to date")
     return stale
@@ -305,10 +362,15 @@ def codex_agents(args):
         else Path.home() / ".codex" / "agents"
     dest.mkdir(parents=True, exist_ok=True)
     record = dest / ".agent-kit-installed.json"
+    if record.is_symlink():
+        sys.exit(f"codex-agents: {record} is a symlink; remove it and run again")
     try:
-        before = set(json.loads(record.read_text())) if record.exists() else set()
+        before = json.loads(record.read_text()) if record.exists() else []
     except ValueError:
-        before = set()
+        before = []
+    # the record is a file anyone can edit: only plain agent file names are ever removed
+    before = {x for x in before if isinstance(x, str) and Path(x).name == x and x.endswith(".toml")} \
+        if isinstance(before, list) else set()
     sources = sorted(PLUGINS.glob("*/codex-agents/*.toml"))
     names = [src.name for src in sources]
     dupes = sorted({x for x in names if names.count(x) > 1})
@@ -317,6 +379,9 @@ def codex_agents(args):
     installed, n = set(), 0
     for src in sources:
         target = dest / src.name
+        if target.is_symlink():
+            print(f"skipped {target}: it is a symlink, and the copy would land wherever it points")
+            continue
         if target.exists() and GENERATED not in target.read_text():
             print(f"skipped {target}: exists and was not generated by agent-kit")
             continue
@@ -326,7 +391,7 @@ def codex_agents(args):
     removed = []
     for name in sorted(before - installed - set(names)):
         target = dest / name
-        if target.exists() and GENERATED in target.read_text():
+        if target.is_file() and not target.is_symlink() and GENERATED in target.read_text():
             target.unlink()
             removed.append(name)
     record.write_text(json.dumps(sorted(installed), indent=1) + "\n")

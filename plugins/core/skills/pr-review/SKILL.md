@@ -32,8 +32,9 @@ If it does not exist, stop and run the `project-profile` skill with the user fir
 pr_review.py doctor --host <claude|codex> --live --run-tests
 ```
 It checks git, the profile, the base branch, that the other vendor's CLI is installed and logged in (`--live` makes
-one tiny real call, which also catches a revoked login), the sandbox, the test command and the project memory. Fix
-every `FAIL` with the user before starting; `start` refuses to run when the verifier is logged out.
+one tiny real call, which also catches a revoked login), the sandbox, the test command and the project memory.
+`--run-tests` runs the test command the way a review does: on a throwaway copy of the current files, never in your
+checkout. Fix every `FAIL` with the user before starting; `start` refuses to run when the verifier is logged out.
 
 **Never push.** Commit only if the profile says `allow_commit: true`, following its rules. Otherwise leave every fix
 uncommitted.

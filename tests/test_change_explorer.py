@@ -24,6 +24,16 @@ class Explorer(RepoCase):
         self.write("app.py", (self.repo / "app.py").read_text() + "\n\ndef fee(total):\n    return total * 0.02\n")
         self.git("commit", "-q", "-am", "add fee")
 
+    def test_non_utf8_text_and_accented_names_are_read(self):
+        (self.repo / "notes.txt").write_bytes("café = 1\n".encode("latin-1"))
+        self.write("café.py", "from app import fee\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "latin-1 and accents")
+        paths = {f["path"] for f in self.facts()["files"]}
+        self.assertIn("café.py", paths)
+        self.assertIn("notes.txt", paths)
+        self.assertTrue(all((self.repo / p).exists() for p in paths), paths)
+
     def ce(self, *args):
         return self.run_script(CE, *args)
 

@@ -35,8 +35,8 @@ settings scripts read; its body holds the rules agents follow. It overrides each
 | `language` | language agents write project texts in (reviews, memory entries), for example `en` or `pt-BR` | `en` |
 | `worktree_links` | git-ignored folders the throwaway copies need, linked from your checkout, comma-separated (for example `node_modules, functions/node_modules, .dart_tool`) | empty |
 | `setup_command` | runs in each throwaway copy before tests (for example `flutter pub get --offline`). `$AGENT_KIT_SOURCE_ROOT` is your checkout, to copy a local cache from (for example `cp "$AGENT_KIT_SOURCE_ROOT/.dart_tool/package_config.json" .dart_tool/`) | empty |
-| `isolate_commands` | run `setup_command`, `test_command` and the bug-fix test with the verifier's limits: writes only in the throwaway copy and the temp folders, no internet unless `verifier_network` (localhost stays open for emulators). macOS only; set `false` elsewhere | `true` |
-| `sandbox_write_paths` | extra folders those commands may write to, comma-separated (for example an SDK cache: `~/fvm, ~/.pub-cache`) | empty |
+| `isolate_commands` | run `setup_command`, `test_command` and the bug-fix test with the verifier's limits: writes only in the throwaway copy, a temp folder of its own (`$TMPDIR`) and your user's temp and cache folders (not the shared `/private/tmp`); never in your checkout, even inside a writable folder; no internet unless `verifier_network` (localhost stays open for emulators). macOS only; set `false` elsewhere | `true` |
+| `sandbox_write_paths` | extra folders those commands may write to, comma-separated (for example an SDK cache: `~/fvm, ~/.pub-cache`); your checkout stays read-only even if one of them contains it | empty |
 | `memory_stop_check` | before an agent stops, ask it to close the memory claims and handoffs its session left open | `true` |
 | `skill_routing` | remind agents at session start and on each prompt to use the skill that fits (skill-router) | `true` |
 | `specs_dir` | where the spec-first skill keeps approved specs | `docs/specs` |

@@ -153,6 +153,16 @@ class Guard(RepoCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown keys", r.stderr)
 
+    def test_the_guard_hook_blocks_when_it_cannot_run(self):
+        """The script denies on its own errors; `onFailure: block` covers the cases where it never answers (cannot
+        start, times out, prints invalid output). Without it the runtime lets the command through."""
+        hooks = json.loads((KIT / "plugins" / "core" / "hooks" / "hooks.json").read_text())["hooks"]
+        guards = [h for group in hooks["PreToolUse"] for h in group["hooks"] if "command_guard.py" in h["command"]]
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(guards[0].get("onFailure"), "block")
+        others = [h for event, groups in hooks.items() if event != "PreToolUse" for g in groups for h in g["hooks"]]
+        self.assertFalse(any("onFailure" in h for h in others), "context and stop hooks fail open, and say so")
+
 
 if __name__ == "__main__":
     unittest.main()

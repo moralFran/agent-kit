@@ -60,13 +60,7 @@ VERIFY_SCHEMA = {
 
 
 def run_dir(root, given):
-    if given:
-        d = Path(given)
-        return d if d.is_absolute() else root / d
-    runs = sorted((root / ".agent-kit" / "runs").glob("bugfix-*/state.json"), key=lambda p: p.stat().st_mtime)
-    if not runs:
-        die("no run yet; start one with: bugfix.py start --host claude|codex --test-cmd ...")
-    return runs[-1].parent
+    return xv.pick_run(root, "bugfix", given, "bugfix.py start --host claude|codex --test-cmd ...")
 
 
 def load_state(d):
@@ -97,15 +91,15 @@ def start(args):
         die("no change since HEAD: write the failing test first, then run start")
     timeout = meta["timeout_minutes"] * 60
     with xv.copy_of(shadow, s_red, meta, root, prefix="bugfix-red-") as wt:
-        code, out = xv.run_isolated(args.test_cmd, wt, meta, timeout)
+        code, out = xv.run_isolated(args.test_cmd, wt, meta, timeout, protect=[root])
     if code == 0:
         shutil.rmtree(d)
         die(f"`{args.test_cmd}` passes without the fix, so it does not reproduce the bug. Make the test fail for "
             f"the reported reason first.\n{out}", EXIT_GREEN_BEFORE)
     (d / "red.txt").write_text(f"$ {args.test_cmd}\n(exit {code})\n{out}\n")
-    (d / "test.diff").write_text(shadow.diff(head_snap, s_red) + "\n")
+    (d / "test.diff").write_bytes(shadow.patch(head_snap, s_red))
     shutil.copyfile(SKILL / "bug-template.md", d / "bug.md")
-    st = {"host": host, "verifier": verifier, "title": args.title or "", "test_cmd": args.test_cmd,
+    st = {"host": host, "verifier": verifier, "session": xv.current_session(), "title": args.title or "", "test_cmd": args.test_cmd,
           "head": head, "head_snapshot": head_snap, "s_red": s_red, "red_files": red_files,
           "snapshots": [], "round": 0, "status": "red", "created": time.strftime("%Y-%m-%d %H:%M:%S")}
     save_state(d, st)
@@ -180,7 +174,7 @@ def verify(args):
     n = st["round"] + 1
     t0 = time.time()
     with xv.copy_of(shadow, s_fix, meta, root, prefix="bugfix-green-") as wt:
-        code, green_out = xv.run_isolated(st["test_cmd"], wt, meta, timeout)
+        code, green_out = xv.run_isolated(st["test_cmd"], wt, meta, timeout, protect=[root])
         (d / "green.txt").write_text(f"$ {st['test_cmd']}\n(exit {code})\n{green_out}\n")
         if code != 0:
             print(f"green: `{st['test_cmd']}` still fails after the fix (exit {code}); no verifier call, no round "
@@ -190,11 +184,11 @@ def verify(args):
         suite = "no test_command in the profile"
         suite_failed = False
         if suite_cmd:
-            scode, sout = xv.run_isolated(suite_cmd, wt, meta, timeout)
+            scode, sout = xv.run_isolated(suite_cmd, wt, meta, timeout, protect=[root])
             (d / "suite.txt").write_text(f"$ {suite_cmd}\n(exit {scode})\n{sout}\n")
             suite_failed = scode != 0
             suite = f"`{suite_cmd}` {'passes' if not suite_failed else f'fails (exit {scode})'}"
-        (d / "fix.diff").write_text(shadow.diff(st["s_red"], s_fix) + "\n")
+        (d / "fix.diff").write_bytes(shadow.patch(st["s_red"], s_fix))
         inp = wt / ".verify-input"
         inp.mkdir()
         for name in ("bug.md", "red.txt", "green.txt", "test.diff", "fix.diff"):
@@ -218,7 +212,7 @@ def verify(args):
         (d / f"round-{n}.verify.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         patch = xv.changed_files(wt, s_fix)
         if patch.strip():
-            (d / f"round-{n}.verifier-files.patch").write_text(patch + "\n")
+            (d / f"round-{n}.verifier-files.patch").write_bytes(patch)
     disc = []
     if not report["test_reproduces_bug"]:
         disc.append("the verifier says the test does not reproduce the reported bug")

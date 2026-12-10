@@ -99,7 +99,7 @@ JSON
 
 ## Automatic reminders (hooks)
 With the kit's `core` plugin enabled, two hooks run in every repository that has `.agent-kit/memory/`, in Claude Code
-and in Codex (in Codex, approve them once in `/hooks`):
+and in Codex (in Codex, approve them in `/hooks`, and again after every update of the plugin):
 - **Session start:** the agent receives the warnings, the work in progress, the open handoffs addressed to its vendor
   or to `any`, and the learned rules.
 - **Stop:** if this session claimed work (`new sync`) or took a handoff and left it open, the agent is asked once to
@@ -110,6 +110,8 @@ and in Codex (in Codex, approve them once in `/hooks`):
   without a session id reminds no one.
 - **Concurrency:** every write holds a per-repository lock and is atomic, so agents working at the same time never
   lose an entry or get the same id.
+- **When a hook fails:** it never blocks the session or the stop, and it says so: the user gets a message and the
+  agent a note that it is working without the project memory. `memory.py check` shows what is broken.
 
 When the rules pile up, the `promote-learnings` skill turns them into tests, lint rules or hooks
 (`memory.py promote L-0004 --to "<where>"`).

@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -71,13 +72,7 @@ VERIFY_SCHEMA = {
 
 # ------------------------------------------------------------------------------------------------------------- runs
 def run_dir(root, given):
-    if given:
-        d = Path(given)
-        return d if d.is_absolute() else root / d
-    runs = sorted((root / ".agent-kit" / "runs").glob("pr-review-*/state.json"), key=lambda p: p.stat().st_mtime)
-    if not runs:
-        die("no run yet; start one with: pr_review.py start --host claude|codex")
-    return runs[-1].parent
+    return xv.pick_run(root, "pr-review", given, "pr_review.py start --host claude|codex")
 
 
 def load_state(d):
@@ -105,10 +100,10 @@ def start(args):
     if not diff.strip():
         shutil.rmtree(d)
         die(f"no changes between {base} and the current state: nothing to review")
-    (d / "pr.diff").write_text(diff + "\n")
+    (d / "pr.diff").write_bytes(shadow.patch(base_snap, s0))
     files = shadow.diff("--name-status", base_snap, s0)
     (d / "changed-files.txt").write_text(files + "\n")
-    st = {"host": host, "verifier": verifier, "branch": branch, "base": base, "merge_base": merge_base,
+    st = {"host": host, "verifier": verifier, "session": xv.current_session(), "branch": branch, "base": base, "merge_base": merge_base,
           "base_snapshot": base_snap, "head": git("rev-parse", "HEAD", cwd=root), "snapshots": [s0], "round": 0, "status": "reviewing",
           "finding_ids": [], "created": time.strftime("%Y-%m-%d %H:%M:%S")}
     save_state(d, st)
@@ -300,8 +295,8 @@ def verify(args):
         inp.mkdir()
         shutil.copyfile(d / "findings.json", inp / "findings.json")
         shutil.copyfile(d / "pr.diff", inp / "pr.diff")
-        (inp / "fixes.diff").write_text(shadow.diff(st["snapshots"][0], sn) + "\n")
-        (inp / "fixes-this-round.diff").write_text(shadow.diff(prev, sn) + "\n")
+        (inp / "fixes.diff").write_bytes(shadow.patch(st["snapshots"][0], sn))
+        (inp / "fixes-this-round.diff").write_bytes(shadow.patch(prev, sn))
         if n > 1:
             shutil.copyfile(d / f"round-{n - 1}.verify.json", inp / "previous-verification.json")
         (inp / "project.md").write_text(profile_text)
@@ -317,7 +312,7 @@ def verify(args):
         (d / f"round-{n}.verify.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         patch = xv.changed_files(wt, sn)
         if patch.strip():
-            (d / f"round-{n}.verifier-files.patch").write_text(patch + "\n")
+            (d / f"round-{n}.verifier-files.patch").write_bytes(patch)
     disc, pending, deferrals = evaluate(data, report, meta, st.get("finding_ids", []))
     pending = pending + deferrals
     render_verification(d, n, report, disc, pending)
@@ -421,15 +416,15 @@ def doctor(args):
             "still passes the status check)")
 
     cmd = meta.get("test_command") or ""
-    if not cmd:
-        add("warn", "test_command", "empty: the verifier will look for the tests on its own")
-    elif args.run_tests:
-        # the command that runs comes from the trusted profile (the base version when this branch changed it)
+    if args.run_tests:
+        # the command that runs comes from the trusted profile (the base version when this branch changed it),
+        # so it is looked up even when this checkout's profile has none
         if not found:                                    # HEAD would make the branch's own profile trusted
             add("fail", "test_command", "not run: no trusted base to take the profile from (pass --base)")
             report()
+        merge_base = git("merge-base", found, "HEAD", cwd=root)
         try:
-            tmeta, _, _ = xv.trusted_profile(root, git("merge-base", found, "HEAD", cwd=root))
+            tmeta, _, _ = xv.trusted_profile(root, merge_base)
         except SystemExit:
             add("fail", "test_command", "no trusted profile to take the command from (see the message above)")
             report()
@@ -437,11 +432,23 @@ def doctor(args):
         if not cmd:
             add("warn", "test_command", "the trusted profile has none, so nothing ran")
         else:
+            # like a review: the current files in a throwaway copy, the checkout itself not writable
             t0 = time.time()
-            code, out = xv.run_isolated(cmd, root, tmeta, tmeta["timeout_minutes"] * 60)
-            tail = out.splitlines()[-1:] or [""]
-            add("ok" if code == 0 else "fail", f"test_command `{cmd}` (trusted profile)",
-                f"exit {code} in {round(time.time() - t0)} s: {tail[0][:150]}")
+            tmp = Path(tempfile.mkdtemp(prefix="agent-kit-doctor-"))
+            try:
+                shadow = xv.Shadow(tmp, root).init()
+                snap = shadow.capture_tree("doctor snapshot", shadow.import_commit(merge_base, "doctor base"))
+                with xv.copy_of(shadow, snap, tmeta, root, prefix="doctor-") as wt:
+                    code, out = xv.run_isolated(cmd, wt, tmeta, tmeta["timeout_minutes"] * 60, protect=[root])
+                tail = out.splitlines()[-1:] or [""]
+                add("ok" if code == 0 else "fail", f"test_command `{cmd}` (trusted profile)",
+                    f"exit {code} in {round(time.time() - t0)} s, in a throwaway copy: {tail[0][:150]}")
+            except SystemExit:
+                add("fail", f"test_command `{cmd}`", "the throwaway copy could not be prepared (see the message above)")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+    elif not cmd:
+        add("warn", "test_command", "empty: the verifier will look for the tests on its own")
     else:
         add("warn", f"test_command `{cmd}`", "not run; `--run-tests` runs it")
 

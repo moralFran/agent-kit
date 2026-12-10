@@ -41,4 +41,8 @@ whose hits were mostly unrelated ("vou revisar jaja", "regressão de legenda"). 
 
 ## Limits
 The hooks steer the agent; they cannot force a skill call. If the agent skips a fitting skill, the session-start rule
-asks it to say why. In Codex, approve the plugin's hooks once in `/hooks`.
+asks it to say why. A hook that fails never blocks the prompt; it tells the user and the agent that the skill rule
+was not added. In Codex, approve the plugin's hooks in `/hooks`, and again after every update of the plugin: until
+then Codex does not run the router's hooks. After an update it also blocks every shell command, because the command
+guard's hook is waiting too; on a first install nothing is blocked and nothing protects yet (see the command-guard
+skill).

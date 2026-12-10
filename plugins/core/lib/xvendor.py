@@ -50,19 +50,25 @@ def other(host):
 KIT_DIR = ".agent-kit"
 # Diffs the kit reads must not depend on the user's git config (external diff, colour, no prefix, relative paths).
 DIFF_CONF = ["-c", "color.ui=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
-             "-c", "diff.relative=false", "-c", "diff.submodule=short"]
+             "-c", "diff.relative=false", "-c", "diff.submodule=short", "-c", "core.quotePath=false"]
 DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]
 
 
-def git(*args, cwd=None, env=None, check=True, strip=True, input=None):
-    r = subprocess.run(["git", *args], cwd=cwd, env=env or READ_ENV, capture_output=True, text=True, input=input)
+def git(*args, cwd=None, env=None, check=True, strip=True, input=None, raw=False):
+    """git's output as text; a Latin-1 file in a diff must not stop the run, so bytes that are not UTF-8 read as �.
+    raw=True returns the exact bytes instead: use it for anything written as a patch someone may apply."""
+    r = subprocess.run(["git", *args], cwd=cwd, env=env or READ_ENV, capture_output=True,
+                       input=input.encode() if isinstance(input, str) else input)
     if check and r.returncode != 0:
-        die(f"git {' '.join(args)} failed: {r.stderr.strip()[-400:]}")
-    return r.stdout.strip() if strip else r.stdout
+        die(f"git {' '.join(args)} failed: {r.stderr.decode('utf-8', 'replace').strip()[-400:]}")
+    if raw:
+        return r.stdout
+    out = r.stdout.decode("utf-8", "replace")
+    return out.strip() if strip else out
 
 
 def repo_root():
-    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, env=READ_ENV)
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=READ_ENV)
     if r.returncode != 0:
         die("not inside a git repository")
     return Path(r.stdout.strip())
@@ -186,7 +192,7 @@ def load_profile(root):
 
 
 def show_file(root, commit, path):
-    r = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=root, capture_output=True, text=True, env=READ_ENV)
+    r = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=READ_ENV)
     return r.stdout if r.returncode == 0 else None
 
 
@@ -264,7 +270,7 @@ def is_head_name(ref):
 
 def default_base(root, required=True):
     r = subprocess.run(["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd=root,
-                       capture_output=True, text=True, env=READ_ENV)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", env=READ_ENV)
     if r.returncode == 0:
         return r.stdout.strip().replace("refs/remotes/", "")
     for cand in ("main", "master", "origin/main", "origin/master"):
@@ -283,6 +289,45 @@ def resolve_ref(root, ref):
 
 
 # ------------------------------------------------------------------------------------------------------ shadow repo
+def current_session(explicit=None):
+    """The agent session running this command: --session first, then CLAUDE_CODE_SESSION_ID (Claude Code) or
+    CODEX_SESSION_ID (Codex). Not CODEX_THREAD_ID first: a Codex subagent has its own thread inside the root session,
+    and hooks receive the session id; the thread id is a last resort for Codex builds that do not export the
+    session id. Empty outside an agent session."""
+    return (explicit or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_SESSION_ID")
+            or os.environ.get("CODEX_THREAD_ID") or "")
+
+
+def pick_run(root, prefix, given, start_hint):
+    """The run folder `verify` and `status` work on. --run wins. Otherwise the latest run this session started.
+    Outside an agent session nothing says whose a run is (runs started by hand, or before runs recorded a session),
+    so one is picked only when it is the only one. Never another session's run: two sessions in the same checkout
+    would otherwise verify each other's work."""
+    if given:
+        d = Path(given)
+        return d if d.is_absolute() else root / d
+    runs = sorted((root / KIT_DIR / "runs").glob(f"{prefix}-*/state.json"), key=lambda p: p.stat().st_mtime)
+    if not runs:
+        die(f"no run yet; start one with: {start_hint}")
+    session = current_session()
+
+    def owner(p):
+        try:
+            return json.loads(p.read_text()).get("session") or ""
+        except (OSError, ValueError):
+            return None
+    mine = [p for p in runs if owner(p) == session]
+    if not mine:
+        listed = "\n".join(f"  --run {p.parent.relative_to(root)}" for p in runs[-5:])
+        who = f"this session ({session})" if session else "outside an agent session"
+        die(f"no {prefix} run was started {who}. Pass the run to use:\n{listed}")
+    if not session and len(mine) > 1:
+        listed = "\n".join(f"  --run {p.parent.relative_to(root)}" for p in mine[-5:])
+        die(f"{len(mine)} {prefix} runs were started outside an agent session, and nothing says which one you mean. "
+            f"Pass the run to use:\n{listed}")
+    return mine[-1].parent
+
+
 def git_path(root, name):
     """Absolute path of a file inside the user's git directory (works for linked worktrees too)."""
     p = Path(git("rev-parse", "--git-path", name, cwd=root))
@@ -305,10 +350,10 @@ class Shadow:
         self.env.update({"GIT_DIR": str(self.dir), "GIT_AUTHOR_NAME": "agent-kit", "GIT_AUTHOR_EMAIL": "agent-kit@local",
                          "GIT_COMMITTER_NAME": "agent-kit", "GIT_COMMITTER_EMAIL": "agent-kit@local"})
 
-    def g(self, *args, work_tree=None, strip=True, input=None, env_extra=None):
+    def g(self, *args, work_tree=None, strip=True, input=None, env_extra=None, raw=False):
         env = {**self.env, "GIT_WORK_TREE": str(work_tree)} if work_tree else dict(self.env)
         env.update(env_extra or {})
-        return git(*self.CONF, *args, cwd=work_tree or self.dir, env=env, strip=strip, input=input)
+        return git(*self.CONF, *args, cwd=work_tree or self.dir, env=env, strip=strip, input=input, raw=raw)
 
     def _import_objects(self, shas):
         """Copies these objects from the user's repository into the shadow (read with pack-objects only)."""
@@ -362,13 +407,23 @@ class Shadow:
         if forced:                                                   # tracked files that match .gitignore
             self.g("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul", work_tree=self.root,
                    input="\0".join(forced), env_extra={"GIT_LITERAL_PATHSPECS": "1"})
-        sparse = []
+        sparse, links = [], []
         for rec in git("ls-files", "-s", "-t", "-z", cwd=self.root, strip=False).split("\0"):
-            if rec.startswith("S "):
-                meta, path = rec.split("\t", 1)
-                _, mode, sha, stage = meta.split()
-                if mode != "160000" and stage == "0":
-                    sparse.append((mode, sha, path))
+            if not rec:
+                continue
+            meta, path = rec.split("\t", 1)
+            tag, mode, sha, stage = meta.split()
+            if stage != "0":
+                continue
+            if mode == "160000":                                 # a submodule not checked out (never initialized,
+                where = self.root / path                         # or outside a sparse checkout) is unchanged
+                if tag == "S" or (where.is_dir() and not (where / ".git").exists()):
+                    links.append((sha, path))
+            elif tag == "S":
+                sparse.append((mode, sha, path))
+        if links:                                                # `add -A` saw an empty folder: keep the gitlink
+            self.g("update-index", "-z", "--index-info", work_tree=self.root,
+                   input="".join(f"160000 {sha}\t{path}\0" for sha, path in links))
         if sparse:
             local = self._present_in_user_repo([sha for _, sha, _ in sparse])
             absent = [path for _, sha, path in sparse if sha not in local]
@@ -440,7 +495,13 @@ class Shadow:
         return commit
 
     def diff(self, *args):
+        """For reading and display only (bytes that are not UTF-8 show as �); files use patch()."""
         return self.g(*DIFF_CONF, "diff", *DIFF_FLAGS, *args, strip=False).rstrip("\n")
+
+    def patch(self, *args):
+        """The diff as git wrote it, byte for byte and with binary files included (--binary), so `git apply` takes
+        it whatever the files hold."""
+        return self.g(*DIFF_CONF, "diff", "--binary", *DIFF_FLAGS, *args, raw=True)
 
     def names(self, *args):
         """Changed paths between two commits, exactly as stored (no quoting of non-ASCII names)."""
@@ -483,7 +544,7 @@ def copy_of(shadow, commit, meta, root, prefix="agent-kit-", inputs=(".verify-in
             f.write("\n".join(exclude) + "\n")
         if meta.get("setup_command"):
             code, out = run_isolated(meta["setup_command"], wt, meta, meta["timeout_minutes"] * 60,
-                                     env={**os.environ, "AGENT_KIT_SOURCE_ROOT": str(root)})
+                                     env={**os.environ, "AGENT_KIT_SOURCE_ROOT": str(root)}, protect=[root])
             if code != 0:
                 die(f"setup_command `{meta['setup_command']}` failed in the throwaway copy (exit {code}):\n{out}")
         git("add", "-A", cwd=wt, env=env)                  # files made by the setup are not the verifier's
@@ -495,13 +556,14 @@ def copy_of(shadow, commit, meta, root, prefix="agent-kit-", inputs=(".verify-in
 
 
 def changed_files(wt, base_commit):
-    """Files the verifier added or changed in its copy, as a patch (inputs and links are excluded). Runs in the
-    throwaway repository only."""
+    """Files the verifier added or changed in its copy, as patch bytes (inputs and links are excluded; b"" when
+    nothing changed). Runs in the throwaway repository only."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     marker = wt / ".git" / "agent-kit-baseline"
     baseline = marker.read_text().strip() if marker.exists() else base_commit
     git("add", "-A", cwd=wt, env=env)
-    return git(*DIFF_CONF, "diff", *DIFF_FLAGS, "--cached", baseline, cwd=wt, env=env, strip=False).rstrip("\n")
+    # --binary: this patch is the only copy of what the verifier wrote, so a binary file must apply from it too
+    return git(*DIFF_CONF, "diff", "--binary", *DIFF_FLAGS, "--cached", baseline, cwd=wt, env=env, raw=True)
 
 
 # ------------------------------------------------------------------------------------------------- running commands
@@ -514,38 +576,62 @@ def shell_argv(cmd):
 def run_shell(cmd, cwd, timeout, wrapper=(), env=None):
     """(exit code, last lines of output). Exit 124 on timeout."""
     try:
-        r = subprocess.run([*wrapper, *shell_argv(cmd)], cwd=cwd, capture_output=True, text=True, timeout=timeout,
+        r = subprocess.run([*wrapper, *shell_argv(cmd)], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                            stdin=subprocess.DEVNULL, env=env)
     except subprocess.TimeoutExpired:
         return 124, f"timed out after {timeout} s"
     return r.returncode, "\n".join((r.stdout + r.stderr).strip().splitlines()[-25:])
 
 
-def sandbox_profile(writable, network):
+def sandbox_profile(writable, network, protect=(), own=()):
+    """sandbox-exec rules; the last matching rule wins. Writes: `writable` folders, minus `protect`, plus `own`
+    (the command's working copy and private temp folder, writable even if they sit inside a protected one)."""
     def q(p):
         return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
-    paths = " ".join(f"(subpath {q(Path(p).resolve())})" for p in writable)
+    def subpaths(ps):
+        return " ".join(f"(subpath {q(Path(p).expanduser().resolve())})" for p in ps)
     rules = ["(version 1)", "(allow default)", "(deny file-write*)",
-             f'(allow file-write* {paths} (literal "/dev/null") (regex #"^/dev/(tty|fd/|dtrace)"))']
+             f'(allow file-write* {subpaths(writable)} (literal "/dev/null") (regex #"^/dev/(tty|fd/|dtrace)"))']
+    if protect:
+        rules.append(f"(deny file-write* {subpaths(protect)})")
+    if own:
+        rules.append(f"(allow file-write* {subpaths(own)})")
     if not network:
         rules += ["(deny network-outbound (remote ip))", '(allow network-outbound (remote ip "localhost:*"))']
     return "\n".join(rules)
 
 
-def run_isolated(cmd, cwd, meta, timeout, env=None):
+def user_dirs():
+    """This user's own temp and cache folders (/var/folders/.../T and C). Java and compilers write there whatever
+    TMPDIR says; unlike /private/tmp, no other user shares them."""
+    found = []
+    for name in ("DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"):
+        r = subprocess.run(["getconf", name], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode == 0 and r.stdout.strip():
+            found.append(r.stdout.strip())
+    return found
+
+
+def run_isolated(cmd, cwd, meta, timeout, env=None, protect=()):
     """Runs a command from the profile or from the author (setup, tests) with the same limits as the verifier:
-    writes only inside `cwd`, the temp folders and `sandbox_write_paths`; no internet unless verifier_network
-    (localhost stays reachable for emulators). macOS sandbox-exec; `isolate_commands: false` turns it off.
-    The setup command also gets AGENT_KIT_SOURCE_ROOT, the user's checkout, to copy local caches from (read-only)."""
+    writes only inside `cwd`, a temp folder of its own (TMPDIR), this user's temp and cache folders and
+    `sandbox_write_paths`; never inside `protect` (the user's checkout, with the run's state), even when a writable
+    folder contains it; no internet unless verifier_network (localhost stays reachable for emulators). macOS
+    sandbox-exec; `isolate_commands: false` turns it off. The setup command also gets AGENT_KIT_SOURCE_ROOT, the
+    user's checkout, to copy local caches from (read-only)."""
     if not meta.get("isolate_commands", True):
         return run_shell(cmd, cwd, timeout, env=env)
     if sys.platform != "darwin" or not shutil.which("sandbox-exec"):
         die("isolating commands needs sandbox-exec (macOS). On other systems set `isolate_commands: false` in "
             ".agent-kit/project.md to run setup and tests without isolation.")
-    tmpdirs = {tempfile.gettempdir(), "/private/tmp", "/private/var/folders"}
-    writable = [cwd, *tmpdirs, *meta.get("sandbox_write_paths", [])]
-    code, out = run_shell(cmd, cwd, timeout, env=env,
-                          wrapper=["sandbox-exec", "-p", sandbox_profile(writable, meta.get("verifier_network"))])
+    private = Path(tempfile.mkdtemp(prefix="agent-kit-tmp-"))
+    try:
+        env = {**(env or os.environ), "TMPDIR": f"{private}/", "TMP": str(private), "TEMP": str(private)}
+        writable = [*user_dirs(), *meta.get("sandbox_write_paths", [])]
+        profile = sandbox_profile(writable, meta.get("verifier_network"), protect=protect, own=[cwd, private])
+        code, out = run_shell(cmd, cwd, timeout, env=env, wrapper=["sandbox-exec", "-p", profile])
+    finally:
+        shutil.rmtree(private, ignore_errors=True)
     if code != 0 and "sandbox_apply" in out:
         die("cannot isolate commands from inside another sandbox (Codex or Claude Code sandboxed shell). Run this "
             "script outside the sandbox (escalated), as the skill says; the verifier call needs that anyway.")
@@ -559,7 +645,7 @@ def verifier_logged_in(verifier):
         return False, f"`{verifier}` is not on PATH"
     cmd = ["codex", "login", "status"] if verifier == "codex" else ["claude", "auth", "status"]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return False, f"`{' '.join(cmd)}` did not answer in 60 s"
     if verifier == "claude":
@@ -591,7 +677,7 @@ def live_ping(verifier):
                    "--no-session-persistence", "--setting-sources", "user", prompt]
             env = clean_env()
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, cwd=tmp, env=env,
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, cwd=tmp, env=env,
                                stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return False, "no answer in 180 s"
@@ -622,7 +708,7 @@ def run_verifier(verifier, wt, prompt, schema, meta, out_dir, timeout):
         for feat in CODEX_DISABLE:
             cmd += ["--disable", feat]
         cmd.append("-")
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         log.write_text(r.stdout[-200000:] + "\n--- stderr ---\n" + r.stderr[-20000:])
         if r.returncode != 0:
             die(f"codex exited {r.returncode}: {r.stderr.strip()[-400:]}")
@@ -637,7 +723,7 @@ def run_verifier(verifier, wt, prompt, schema, meta, out_dir, timeout):
            "--disallowedTools", "WebFetch,WebSearch,Bash(git push *),Bash(git commit *)",
            "--strict-mcp-config", "--setting-sources", "user", "--no-session-persistence",
            "--settings", json.dumps(settings), "--output-format", "json", "--json-schema", json.dumps(schema)]
-    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=wt, env=clean_env())
+    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=wt, env=clean_env())
     log.write_text(r.stdout[-200000:] + "\n--- stderr ---\n" + r.stderr[-20000:])
     try:
         out = json.loads(r.stdout)

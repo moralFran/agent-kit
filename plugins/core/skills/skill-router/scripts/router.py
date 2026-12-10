@@ -21,7 +21,13 @@ SKILL = Path(__file__).resolve().parent.parent
 SKILLS = SKILL.parent
 sys.path.insert(0, str(SKILLS.parent / "lib"))
 import xvendor as xv  # noqa: E402  (shared profile parser)
-ROUTES = json.loads((SKILL / "routes.json").read_text())
+
+
+def routes():
+    """Read when needed, inside the hook's error handling: a broken routes.json must not crash the script on import."""
+    return json.loads((SKILL / "routes.json").read_text())
+
+
 NEGATION = r"(sem|without|no|skip|pula|pular|n[aã]o (precisa|quero|use|usa|usar)( de| do| da| o| a)?)"
 
 
@@ -78,12 +84,12 @@ def subagent_text():
 
 
 def opted_out(prompt):
-    return any(re.search(p, prompt, re.I) for p in ROUTES["opt_out"])
+    return any(re.search(p, prompt, re.I) for p in routes()["opt_out"])
 
 
 def matches(prompt):
     found = []
-    for r in ROUTES["routes"]:
+    for r in routes()["routes"]:
         names = "|".join(re.escape(n) for n in r["names"])
         if re.search(rf"\b{NEGATION} (o |a |the )?({names})\b", prompt, re.I):
             continue                                     # "sem pr-review", "no bug-fix"
@@ -109,22 +115,36 @@ def emit(event, text):
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
 
 
+HOOK_EVENTS = {"session-start": "SessionStart", "subagent-start": "SubagentStart", "prompt": "UserPromptSubmit"}
+
+
 def hook(event):
+    """Fails open but never in silence: an error does not block the prompt or the session, and the hook says so to the
+    user and to the agent instead of leaving them without the skill rule unknowingly."""
     try:
-        payload = json.loads(sys.stdin.read() or "{}")
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            payload = {}                                  # an unreadable payload has no prompt to route
         cwd = payload.get("cwd") or os.getcwd()
         if routing_off(repo_root(cwd if os.path.isdir(cwd) else os.getcwd())):
             return
         if event == "session-start":
-            emit("SessionStart", session_text())
+            text = session_text()
         elif event == "subagent-start":
-            emit("SubagentStart", subagent_text())
+            text = subagent_text()
         else:
             prompt = payload.get("prompt") or payload.get("user_prompt") or ""
-            if isinstance(prompt, str) and prompt.strip():
-                emit("UserPromptSubmit", prompt_text(prompt))
+            text = prompt_text(prompt) if isinstance(prompt, str) and prompt.strip() else ""
+        emit(HOOK_EVENTS[event], text)
     except Exception as e:                                # a hint must never block the user's prompt
-        print(f"skill-router: {type(e).__name__}: {e}", file=sys.stderr)
+        why = f"{type(e).__name__}: {e}"
+        print(f"skill-router: {why}", file=sys.stderr)
+        warning = (f"agent-kit: the skill-router hook failed ({why[:300]}), so the rule to use the installed skills "
+                   "was not added here. Skills still work when invoked by name.")
+        print(json.dumps({"systemMessage": warning, "hookSpecificOutput": {
+            "hookEventName": HOOK_EVENTS[event],
+            "additionalContext": warning + " Tell the user about this once, and still use a skill that fits."}}))
 
 
 def main():

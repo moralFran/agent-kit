@@ -1,5 +1,6 @@
 """router.py: which prompts point to which skill, opting out, the hook contract in both tools, failing open."""
 import json
+import shutil
 import unittest
 
 from helpers import KIT, RepoCase
@@ -127,6 +128,21 @@ class Router(RepoCase):
         r = self.run_script(ROUTER, "hook", "prompt", stdin="{not json")
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout.strip(), "")
+
+    def test_a_broken_router_never_blocks_but_is_reported(self):
+        plugin = self.tmp / "core"                                        # a copy, so the kit's own file stays whole
+        shutil.copytree(KIT / "plugins" / "core", plugin, ignore=shutil.ignore_patterns("__pycache__"))
+        (plugin / "skills" / "skill-router" / "routes.json").write_text("{broken")
+        router = plugin / "skills" / "skill-router" / "scripts" / "router.py"
+        payload = json.dumps({"session_id": "s1", "cwd": str(self.repo), "prompt": "corrige esse bug"})
+        r = self.run_script(router, "hook", "prompt", stdin=payload)
+        self.assertEqual(r.returncode, 0, r.stderr)                       # the prompt goes through
+        out = json.loads(r.stdout)
+        self.assertIn("skill-router hook failed", out["systemMessage"])   # the user sees it
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
+        self.assertIn("Tell the user", out["hookSpecificOutput"]["additionalContext"])          # and the agent
+        r = self.run_script(router, "hook", "session-start", stdin=payload)                    # needs no routes
+        self.assertIn("This kit's skills", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
 
 
 if __name__ == "__main__":

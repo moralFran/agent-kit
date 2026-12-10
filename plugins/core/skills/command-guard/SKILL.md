@@ -7,7 +7,10 @@ description: "Turns a repository's command rules (never push, read-only git, no 
 
 The `core` plugin ships a PreToolUse hook on the shell tool, for Claude Code and Codex. Before any command runs, it
 reads `<repo>/.agent-kit/guard.json` and blocks what the policy forbids, with the reason shown to the agent. Without
-the file it does nothing. On any internal error it blocks, so a broken policy never lets a command through.
+the file it does nothing. On any internal error it blocks, so a broken policy never lets a command through. The hook
+is registered with `"onFailure": "block"`, so a guard that cannot start, times out or prints invalid output also
+blocks the command (checked in a real Claude Code session: without it, the command ran). The cost: if `python3`
+disappears from PATH, every shell command is blocked until it is back.
 
 **Where it stops.** It catches honest mistakes: `git push`, `firebase deploy`, a command without the project's
 wrapper. Syntax it does not know is blocked instead of parsed: a separator glued to a redirection (`&&>`) or a wrapper
@@ -36,7 +39,15 @@ the parser cannot read is blocked as a whole; rewrite it more simply.
   glued to a word), variable assignments, `git -C <dir>`, `make VAR=x target`, and package runners
   (`npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`; `yarn <bin>` and `pnpm <bin>` are checked both as themselves
   and as the local program they run).
-- **Codex:** approve the hook once in `/hooks`.
+- **Codex:** the hook needs your approval in `/hooks`, and what happens before you give it depends on the case:
+  - **First install (never approved):** Codex leaves a new hook out of the list it runs. The guard does not run and
+    **nothing is blocked**, so the policy protects nothing yet. (Codex CLI 0.175.0, read in its source; the block
+    below does not apply here.)
+  - **After an update of the plugin (approved before, now modified):** Codex counts the hook as failed, and because
+    it is registered with `"onFailure": "block"`, **every shell command is blocked**, even `git status`, with "This
+    hook is configured to block continuation on failure". Seen on this kit's own install after each update.
+  In both cases open `/hooks` and approve it (`t` in the event list approves every pending hook); in the second,
+  commands work again right away. `kit test --live` shows whether the guard is running.
 
 ## Write a policy
 1. Read the repository's AGENTS.md, CLAUDE.md and `.agent-kit/project.md`. List every rule about commands: what must

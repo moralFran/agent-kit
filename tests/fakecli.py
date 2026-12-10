@@ -8,6 +8,8 @@ Controlled by environment variables:
   FAKE_CAPTURE=DIR    copy of .verify-input/ saved as DIR/round-N/, plus DIR/round-N.env.json
   FAKE_WRITE_FILE=1   the verifier also writes tests/test_from_verifier.py in its working copy
   FAKE_NO_OUTPUT=1    codex exits 0 without writing its -o report
+  FAKE_APPEND_LATIN1=PATH  the verifier appends a Latin-1 line to PATH in its working copy
+  FAKE_WRITE_BINARY=PATH   the verifier writes a small binary file at PATH in its working copy
 """
 import json
 import os
@@ -55,6 +57,11 @@ if cap:
 if os.environ.get("FAKE_WRITE_FILE"):
     (workdir / "tests").mkdir(exist_ok=True)
     (workdir / "tests" / "test_from_verifier.py").write_text("def test_written_by_verifier():\n    assert True\n")
+if os.environ.get("FAKE_WRITE_BINARY"):
+    (workdir / os.environ["FAKE_WRITE_BINARY"]).write_bytes(bytes(range(256)) * 4)
+if os.environ.get("FAKE_APPEND_LATIN1"):
+    with open(workdir / os.environ["FAKE_APPEND_LATIN1"], "ab") as f:
+        f.write("maçã = 2\n".encode("latin-1"))
 
 if name == "codex":
     if not os.environ.get("FAKE_NO_OUTPUT"):

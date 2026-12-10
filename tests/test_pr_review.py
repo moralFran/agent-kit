@@ -3,8 +3,12 @@ import json
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from helpers import KIT, PR_REVIEW, PROFILE, RepoCase, finding, report, verdict
+
+sys.path.insert(0, str(KIT / "plugins" / "core" / "lib"))
+import xvendor as xv  # noqa: E402
 
 
 class Start(RepoCase):
@@ -159,6 +163,100 @@ class Rounds(RepoCase):
         self.assertIn("refund", diff)
         self.assertEqual(self.git_dir_state(), before)
         self.assertFalse((self.repo / "sparse.txt").exists())             # the work tree was not written
+
+    def test_a_submodule_that_is_not_checked_out_is_not_a_deletion(self):
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        for args in (("init", "-q"), ("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty",
+                                      "-m", "lib")):
+            subprocess.run(["git", *args], cwd=sub, check=True)
+        self.git("checkout", "-q", "main")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "vendor/lib")
+        self.git("commit", "-q", "-m", "submodule")
+        self.git("checkout", "-q", "feature/x")
+        self.git("rebase", "-q", "main")
+        self.git("submodule", "deinit", "-q", "-f", "vendor/lib")         # as in a fresh clone: an empty folder
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.start()
+        diff = (self.run_dir() / "pr.diff").read_text()
+        self.assertNotIn("vendor/lib", diff)
+        self.assertIn("refund", diff)
+
+    def test_non_utf8_text_and_accented_file_names_do_not_stop_the_review(self):
+        (self.repo / "notes.txt").write_bytes("café = 1\n".encode("latin-1"))
+        self.write("café.py", "X = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "latin-1 notes")
+        self.start()
+        diff = (self.run_dir() / "pr.diff").read_bytes()
+        self.assertIn("b/café.py".encode(), diff)                         # the real name, not "caf\303\251.py"
+        self.assertIn("café = 1".encode("latin-1"), diff)                 # the file's own bytes, not �
+
+    def test_the_review_diff_of_a_binary_change_reverses_to_the_base(self):
+        (self.repo / "logo.bin").write_bytes(bytes(range(256)) * 8)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "a binary file")
+        self.start()
+        diff = self.run_dir() / "pr.diff"
+        self.assertIn(b"GIT binary patch", diff.read_bytes())
+        r = subprocess.run(["git", "apply", "--check", "-R", str(diff)], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_patches_of_non_utf8_files_still_apply(self):
+        (self.repo / "notes.txt").write_bytes("café = 1\n".encode("latin-1"))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "latin-1 notes")
+        self.start()
+        self.write_findings([finding("F1")])
+        self.set_report(1, report([verdict("F1")]))
+        self.env["FAKE_APPEND_LATIN1"] = "notes.txt"
+        self.env["FAKE_WRITE_BINARY"] = "fixture.bin"
+        self.assertEqual(self.pr("verify").returncode, 10)
+        d = self.run_dir()
+        patch = d / "round-1.verifier-files.patch"
+        self.assertIn("maçã = 2".encode("latin-1"), patch.read_bytes())
+        self.assertIn(b"GIT binary patch", patch.read_bytes())            # a binary file applies from the patch too
+        r = subprocess.run(["git", "apply", "--check", str(patch)], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)                       # applies on the reviewed tree
+        subprocess.run(["git", "apply", str(patch)], cwd=self.repo, check=True)
+        self.assertEqual((self.repo / "fixture.bin").read_bytes(), bytes(range(256)) * 4)
+        (self.repo / "fixture.bin").unlink()
+        self.git("checkout", "--", "notes.txt")
+        r = subprocess.run(["git", "apply", "--check", "-R", str(d / "pr.diff")], cwd=self.repo, capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)                       # and the review diff reverses to the base
+
+    def test_verify_and_status_never_pick_another_sessions_run(self):
+        a = {**self.env, "CLAUDE_CODE_SESSION_ID": "session-a"}
+        b = {**self.env, "CLAUDE_CODE_SESSION_ID": "session-b"}
+        self.assertEqual(self.pr("start", "--host", "claude", env=a).returncode, 0)
+        run_a = self.run_dir()
+        self.assertEqual(self.pr("start", "--host", "claude", env=b).returncode, 0)   # newer, another session
+        run_b = self.run_dir()
+        self.assertNotEqual(run_a, run_b)
+        self.assertIn(f"run: {run_a}", self.pr("status", env=a).stdout)
+        self.assertIn(f"run: {run_b}", self.pr("status", env=b).stdout)
+        r = self.pr("status")                                             # outside any agent session
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--run", r.stderr)
+        self.assertIn(f"run: {run_a}", self.pr("status", "--run", str(run_a)).stdout)
+
+    def test_outside_a_session_a_run_is_picked_only_when_it_is_the_only_one(self):
+        self.assertEqual(self.pr("start", "--host", "claude").returncode, 0)          # by hand, no session
+        first = self.run_dir()
+        self.assertIn(f"run: {first}", self.pr("status").stdout)
+        st = json.loads((first / "state.json").read_text())
+        del st["session"]                                                 # a run from before sessions were recorded
+        (first / "state.json").write_text(json.dumps(st))
+        self.assertIn(f"run: {first}", self.pr("status").stdout)
+        self.assertEqual(self.pr("start", "--host", "claude").returncode, 0)          # a second one, also by hand
+        r = self.pr("status")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("nothing says which one you mean", r.stderr)
+        self.assertIn(f"--run {first.relative_to(self.repo)}", r.stderr)
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"run: {first}", self.pr("status", "--run", str(first)).stdout)
 
     def test_diffs_ignore_the_users_git_config(self):
         home = self.tmp / "home"                                          # the user's ~/.gitconfig
@@ -524,6 +622,40 @@ class Isolation(RepoCase):
         self.assertIn("setup_command", r.stderr)
         self.assertFalse(target.exists())
 
+    def test_doctor_runs_the_tests_in_a_copy_and_cannot_write_into_the_checkout(self):
+        target = self.repo / "doctor-escaped.txt"
+        cmd = f"{{ echo x > '{target}'; }} 2>/dev/null; test -f app.py && echo ran-in-$(basename $(pwd))"
+        self.replace_base_profile(PROFILE.replace("python3 -c 'print(42)'", cmd))
+        r = self.pr("doctor", "--host", "claude", "--run-tests")
+        self.assertIn("(trusted profile): exit 0", r.stdout, r.stdout + r.stderr)
+        self.assertIn("ran-in-repo", r.stdout)                            # the copy has the project's files
+        self.assertFalse(target.exists(), "the doctor's test command wrote into the user's checkout")
+        self.assertEqual(len(self.worktrees()), 1)                        # no extra worktree left behind
+        self.assertEqual(self.git("status", "--porcelain"), "")           # and no run folder or file in the checkout
+
+        shared = Path("/private/tmp") / f"agent-kit-escape-{self.tmp.name}"
+        self.addCleanup(lambda: shared.unlink(missing_ok=True))
+        code, out = xv.run_isolated(f'echo own > "$TMPDIR/own" && cat "$TMPDIR/own" && echo "$TMPDIR"', self.repo,
+                                    {"timeout_minutes": 1}, 60)
+        self.assertEqual(code, 0, out)
+        private = Path(out.splitlines()[-1])
+        self.assertIn("agent-kit-tmp-", private.name)
+        self.assertFalse(private.exists(), "the private temp folder outlived the command")
+        code, out = xv.run_isolated(f"echo x > '{shared}'", self.repo, {"timeout_minutes": 1}, 60)
+        self.assertNotEqual(code, 0)
+        self.assertFalse(shared.exists(), "a command wrote into the shared /private/tmp")
+
+    def test_a_protected_checkout_stays_read_only_even_inside_a_writable_folder(self):
+        target = self.repo / "escaped.txt"
+        meta = {"timeout_minutes": 1, "sandbox_write_paths": [str(self.tmp)]}     # contains the checkout
+        copy = self.tmp / "copy"
+        copy.mkdir()
+        code, _ = xv.run_isolated(f"echo x > '{target}'", copy, meta, 60, protect=[self.repo])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(target.exists())
+        code, out = xv.run_isolated("echo x > made.txt", copy, meta, 60, protect=[self.repo])
+        self.assertEqual(code, 0, out)                                    # its own copy stays writable
+
     def test_isolation_can_be_turned_off_by_the_profile(self):
         target = self.repo / "escaped.txt"
         prof = PROFILE.replace("language: en", f"language: en\nisolate_commands: false\nsetup_command: echo x > '{target}'")
@@ -533,6 +665,11 @@ class Isolation(RepoCase):
         self.set_report(1, report([verdict("F1")]))
         self.assertEqual(self.pr("verify").returncode, 0)
         self.assertTrue(target.exists())
+
+
+class IsolationInSharedTemp(Isolation):
+    """The same checks with the user's checkout under /private/tmp, a folder every process can write to."""
+    base_dir = "/private/tmp/agent-kit-tests"
 
 
 class Doctor(RepoCase):
@@ -566,6 +703,15 @@ class Doctor(RepoCase):
         r = self.pr("doctor", "--host", "claude", "--run-tests")
         self.assertIn("the trusted profile has none, so nothing ran", r.stdout)
         self.assertNotIn("(trusted profile): exit 0", r.stdout)
+
+    def test_run_tests_runs_the_base_command_when_the_local_profile_has_none(self):
+        self.replace_base_profile(PROFILE.replace("print(42)", "raise SystemExit(3)"))   # the base's tests fail
+        self.write(".agent-kit/project.md", PROFILE.replace("test_command: \"python3 -c 'print(42)'\"\n", ""))
+        self.git("commit", "-q", "-am", "the branch removes the test command")
+        r = self.pr("doctor", "--host", "claude", "--run-tests")
+        self.assertIn("(trusted profile): exit 3", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 1)                                 # not "ready"
+        self.assertNotIn("doctor: ready", r.stdout)
 
     def test_doctor_runs_no_tests_without_a_trusted_base(self):
         self.git("branch", "-m", "main", "trunk")

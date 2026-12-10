@@ -285,16 +285,46 @@ class Hooks(MemoryCase):
         self.assertIn("H-0001", out["reason"])
         self.assertIsNone(self.hook("stop", session="s2"))
 
-    def test_a_broken_memory_file_never_blocks_stopping(self):
+    def test_a_broken_memory_file_never_blocks_but_is_reported(self):
         self.new("sync", SYNC, session="s1")
         (self.dir / "sync.md").write_text("# hand-edited, sections gone\n")
         env = dict(self.env)
         payload = {"session_id": "s1", "cwd": str(self.repo)}
+        names = {"session-start": "SessionStart", "subagent-start": "SubagentStart"}
         for event in ("stop", "session-start", "subagent-start"):
             r = self.mem("hook", event, stdin=json.dumps(payload), env=env)
             self.assertEqual(r.returncode, 0, f"{event}: {r.stderr}")
-            self.assertEqual(r.stdout.strip(), "")
             self.assertIn("hook skipped", r.stderr)
+            out = json.loads(r.stdout)                                    # one JSON answer, nothing half-written
+            self.assertNotIn("decision", out, "a broken file must not block")
+            self.assertIn("project memory hook failed", out["systemMessage"])          # the user sees it
+            self.assertIn("memory.py check", out["systemMessage"])
+            if event == "stop":
+                self.assertNotIn("hookSpecificOutput", out)
+                self.assertIn("not checked for open work", out["systemMessage"])
+            else:
+                ctx = out["hookSpecificOutput"]                           # and so does the agent
+                self.assertEqual(ctx["hookEventName"], names[event])
+                self.assertIn("Tell the user", ctx["additionalContext"])
+                self.assertIn("without the project memory", ctx["additionalContext"])
+
+    def test_an_incomplete_memory_is_reported_not_treated_as_absent(self):
+        self.new("sync", SYNC, session="s1")                              # open work in this session
+        (self.dir / "handoff.md").unlink()
+        payload = {"session_id": "s1", "cwd": str(self.repo)}
+        for event in ("session-start", "subagent-start", "stop"):
+            r = self.mem("hook", event, stdin=json.dumps(payload), env=dict(self.env))
+            self.assertEqual(r.returncode, 0, f"{event}: {r.stderr}")
+            out = json.loads(r.stdout)
+            self.assertIn("handoff.md missing", out["systemMessage"], event)
+            self.assertNotIn("decision", out)
+            if event != "stop":
+                self.assertIn("handoff.md missing", out["hookSpecificOutput"]["additionalContext"])
+        for name in ("sync.md", "learnings.md"):                          # none of the three: not set up, silence
+            (self.dir / name).unlink()
+        for event in ("session-start", "stop"):
+            r = self.mem("hook", event, stdin=json.dumps(payload), env=dict(self.env))
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), event)
 
     def test_a_quoted_false_turns_the_stop_check_off(self):
         self.write(".agent-kit/project.md", (self.repo / ".agent-kit/project.md").read_text()

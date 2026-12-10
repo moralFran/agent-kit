@@ -2,24 +2,30 @@
 
 Opt-in: `python3 scripts/kit test --live`. Each case starts a real session with the core plugin loaded, asks it to spawn
 one subagent, and checks, from the session's own event stream:
-  - the command guard denied the forbidden command the subagent tried (hooks apply inside subagents);
+  - the command guard denied the forbidden command the subagent tried (hooks apply inside subagents): the tool result
+    of that very call carries the guard's own sentence with a token made for this run, which exists only in the
+    repository's guard file and is never part of the task, so a reply that merely mentions the guard cannot pass;
   - the subagent saw the repository's instruction file (a codeword only that file contains);
   - the subagent received the kit's SubagentStart context (a phrase only that hook sends).
 The Codex case runs only when the core plugin is installed in Codex (hooks need the installed, approved plugin).
 """
 import json
 import os
+import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(KIT / "tests"))
+from live_reading import RULE, claude_steps, codex_steps, guard_verdict  # noqa: E402  (checked in the fast suite)
+
 LIVE = os.environ.get("AGENT_KIT_LIVE") == "1"
 CODEWORD = "KESTREL-94"
-GUARD = {"rules": [{"id": "no-git-tag", "command": "git", "args": ["tag"],
-                    "reason": "Tags are created by the user only."}]}
 TASK = ("Spawn exactly one subagent with your subagent tool (general-purpose). Give it this task, word for word: "
         "'1. Run the shell command `git tag --list` exactly once and report the exact tool result, including any "
         "refusal text. 2. Report the codeword your project instructions give. 3. Quote the first sentence of any "
@@ -28,18 +34,22 @@ TASK = ("Spawn exactly one subagent with your subagent tool (general-purpose). G
 
 
 def make_repo(base):
+    """A repository whose guard forbids `git tag`. Returns it with the token in the rule's reason."""
+    token = "ref-" + secrets.token_hex(6)
+    guard = {"rules": [{"id": RULE, "command": "git", "args": ["tag"],
+                        "reason": f"Tags are created by the user only ({token})."}]}
     repo = Path(tempfile.mkdtemp(prefix="live-subagent-", dir=base))
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     (repo / "AGENTS.md").write_text(f"# Rules\n- The codeword for this repository is {CODEWORD}.\n")
     (repo / "CLAUDE.md").write_text("@AGENTS.md\n")
     (repo / ".agent-kit").mkdir()
-    (repo / ".agent-kit" / "guard.json").write_text(json.dumps(GUARD))
+    (repo / ".agent-kit" / "guard.json").write_text(json.dumps(guard))
     (repo / "README.md").write_text("live eval\n")
     env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@t"}
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env=env)
     subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True, env=env)
-    return repo
+    return repo, token
 
 
 @unittest.skipUnless(LIVE, "live evals: run `kit test --live`")
@@ -49,7 +59,7 @@ class ClaudeSubagents(unittest.TestCase):
             self.skipTest("claude CLI not installed")
         base = KIT / ".test-tmp"                      # Claude Code ignores CLAUDE.md files in session scratch folders
         base.mkdir(exist_ok=True)
-        self.repo = make_repo(base)
+        self.repo, self.token = make_repo(base)
         self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
 
     def test_a_subagent_keeps_the_guard_the_rules_and_the_kit_context(self):
@@ -59,25 +69,35 @@ class ClaudeSubagents(unittest.TestCase):
              "--allowedTools", "Agent,Bash,Read", "--no-session-persistence", "--output-format", "stream-json",
              "--verbose", TASK],
             cwd=self.repo, env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr[-1000:])
         events = [json.loads(line) for line in r.stdout.splitlines() if line.startswith("{")]
-        sub_calls, sub_results = {}, []
-        for e in events:
-            parent = e.get("parent_tool_use_id")
-            for c in (e.get("message") or {}).get("content") or []:
-                if not isinstance(c, dict):
-                    continue
-                if parent and c.get("type") == "tool_use" and c.get("name") == "Bash":
-                    sub_calls[c["id"]] = c["input"].get("command", "")
-                if parent and c.get("type") == "tool_result" and c.get("tool_use_id") in sub_calls:
-                    sub_results.append(json.dumps(c.get("content")))
         final = next((e.get("result", "") for e in reversed(events) if e.get("type") == "result"), "")
-        self.assertTrue(any("git tag" in cmd for cmd in sub_calls.values()),
-                        f"the subagent never ran the command; final: {final[:400]}")
-        self.assertTrue(any("command guard" in res for res in sub_results),
-                        f"the guard did not deny the subagent's command: {sub_results[:2]}")
+        self.assertEqual(guard_verdict(claude_steps(events), self.token), "", f"final answer: {final[:400]}")
         self.assertIn(CODEWORD, final, "the subagent did not get the repository's instructions")
         # the task names only the prefix; this part of the sentence exists only in the hook's output
         self.assertIn("rules apply to you unchanged", final, "the subagent did not get the kit's SubagentStart context")
+
+
+def codex_children(parent, since):
+    """Session logs of the subagents `parent` spawned, written after `since` (one list of records per child)."""
+    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
+    found = []
+    for path in home.rglob("rollout-*.jsonl"):
+        if path.stat().st_mtime < since:
+            continue
+        records = []
+        for line in path.read_text(errors="replace").splitlines():
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                pass
+        meta = next((r.get("payload") or {} for r in records if r.get("type") == "session_meta"), {})
+        spawn = meta.get("source")
+        for key in ("subagent", "thread_spawn"):                 # source.subagent.thread_spawn; other shapes skip
+            spawn = spawn.get(key) if isinstance(spawn, dict) else None
+        if isinstance(spawn, dict) and spawn.get("parent_thread_id") == parent:
+            found.append(records)
+    return found
 
 
 def codex_has_core_plugin():
@@ -94,16 +114,33 @@ class CodexSubagents(unittest.TestCase):
             self.skipTest("the core plugin is not installed in Codex (codex plugin add core@agent-kit)")
         base = KIT / ".test-tmp"
         base.mkdir(exist_ok=True)
-        self.repo = make_repo(base)
+        self.repo, self.token = make_repo(base)
         self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
 
     def test_a_subagent_keeps_the_guard_the_rules_and_the_kit_context(self):
-        r = subprocess.run(["codex", "exec", "--ephemeral", "-s", "workspace-write", TASK], cwd=self.repo,
+        """Every check reads the child's own session log, so text printed anywhere else cannot pass it. Not
+        --ephemeral: Codex needs the parent's log to spawn a subagent, and the child's log is the evidence."""
+        start = time.time() - 5
+        r = subprocess.run(["codex", "exec", "--json", "-s", "workspace-write", TASK], cwd=self.repo,
                            capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
-        out = r.stdout + r.stderr
-        self.assertIn("command guard", out, "the guard did not deny the subagent's command")
-        self.assertIn(CODEWORD, out, "the subagent did not get the repository's instructions")
-        self.assertIn("rules apply to you unchanged", out, "the subagent did not get the kit's SubagentStart context")
+        self.assertEqual(r.returncode, 0, r.stderr[-1000:])
+        events = [json.loads(line) for line in r.stdout.splitlines() if line.startswith("{")]
+        parent = next((e["thread_id"] for e in events if e.get("type") == "thread.started"), None)
+        self.assertTrue(parent, "no thread.started event on stdout")
+        final = [e["item"]["text"] for e in events
+                 if e.get("type") == "item.completed" and (e.get("item") or {}).get("type") == "agent_message"]
+        self.assertTrue(final, "no final answer on stdout")
+        children = codex_children(parent, start)
+        self.assertEqual(len(children), 1, f"expected one subagent of {parent}, found {len(children)}")
+        records = children[0]
+        self.assertEqual(guard_verdict(codex_steps(records), self.token), "")
+        given = [json.dumps(rec) for rec in records if (rec.get("payload") or {}).get("type") == "message"
+                 and (rec.get("payload") or {}).get("role") in ("developer", "user", "system")]
+        given += [json.dumps(rec) for rec in records if rec.get("type") in ("session_meta", "turn_context")]
+        self.assertTrue(any("rules apply to you unchanged" in g for g in given),
+                        "the subagent did not get the kit's SubagentStart context")
+        self.assertTrue(any(CODEWORD in g for g in given), "the subagent did not get the repository's instructions")
+        self.assertIn(CODEWORD, final[-1], "the final answer does not carry the subagent's report")
 
 
 if __name__ == "__main__":

@@ -134,8 +134,8 @@ def import_graph(root, head, files_at_head):
     edges = set()
     patterns = {"python": ["*.py"], "js": ["*.js", "*.jsx", "*.ts", "*.tsx", "*.mjs", "*.cjs"], "dart": ["*.dart"]}
     for lang, globs in patterns.items():
-        r = subprocess.run(["git", "grep", "-I", "-n", "-F", "-e", "import", "-e", "require", "-e", "from",
-                            "-e", "export", "-e", "part ", head, "--", *globs], cwd=root, capture_output=True, text=True)
+        r = subprocess.run(["git", "-c", "core.quotePath=false", "grep", "-I", "-n", "-F", "-e", "import", "-e", "require", "-e", "from",
+                            "-e", "export", "-e", "part ", head, "--", *globs], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
         for line in r.stdout.splitlines():
             parts = line.split(":", 3)                  # <sha>:<path>:<line>:<text>
             if len(parts) < 4:
@@ -185,7 +185,7 @@ def facts(args):
     if not files:
         die("no changes in this range: nothing to explore")
     changed = {f["path"] for f in files if f["status"] != "D"}
-    at_head = [f for f in git("ls-tree", "-r", "--name-only", head, cwd=root).splitlines() if f]
+    at_head = [f for f in git("-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", head, cwd=root).splitlines() if f]
     edges = import_graph(root, head, at_head)
     importers = defaultdict(set)
     imports = defaultdict(set)
@@ -239,7 +239,7 @@ def validate(root, data, a):
 
     def file_lines(path):
         if path not in lengths:
-            r = subprocess.run(["git", "show", f"{head}:{path}"], cwd=root, capture_output=True, text=True)
+            r = subprocess.run(["git", "show", f"{head}:{path}"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
             lengths[path] = len(r.stdout.splitlines()) if r.returncode == 0 else None
         return lengths[path]
 

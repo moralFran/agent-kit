@@ -30,6 +30,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import io
 import json
 import re
 import os
@@ -129,8 +130,7 @@ def current_session(explicit=None):
     CLAUDE_CODE_SESSION_ID (Claude Code) or CODEX_SESSION_ID (Codex). Not CODEX_THREAD_ID: a Codex subagent has its
     own thread inside the root session, and the Stop hook receives the session id. The thread id is a last resort
     for Codex builds that do not export the session id."""
-    return (explicit or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_SESSION_ID")
-            or os.environ.get("CODEX_THREAD_ID") or "")
+    return xv.current_session(explicit)
 
 
 def load_claims(d):
@@ -444,16 +444,38 @@ def stop_reasons(d, session):
     return reasons
 
 
+HOOK_EVENTS = {"session-start": "SessionStart", "subagent-start": "SubagentStart"}
+
+
 def hook(args):
-    """Hooks fail open: a broken memory file or any internal error never blocks the agent (a Stop hook that exits 2
-    would keep it from stopping). Only a real open claim blocks, through the JSON decision."""
+    """Hooks fail open but never in silence: a broken memory file or any internal error does not block the agent (a
+    Stop hook that exits 2 would keep it from stopping), and the hook says so where it is seen: a message for the
+    user and, when the event carries context, a note for the agent. Only a real open claim blocks, through the JSON
+    decision. Output is held back until the hook finishes, so a failure never leaves half an answer on stdout."""
+    out, err = io.StringIO(), io.StringIO()
+    why = ""
     try:
-        run_hook(args)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            run_hook(args)
     except SystemExit as e:
         if e.code not in (0, None):
-            print("memory: hook skipped (see the message above); run `memory.py check`", file=sys.stderr)
+            why = (err.getvalue().strip().splitlines() or ["the memory files could not be read"])[-1]
     except Exception as e:
-        print(f"memory: hook skipped ({type(e).__name__}: {e}); run `memory.py check`", file=sys.stderr)
+        why = f"{type(e).__name__}: {e}"
+    sys.stderr.write(err.getvalue())
+    if not why:
+        sys.stdout.write(out.getvalue())
+        return
+    print(f"memory: hook skipped ({why}); run `memory.py check`", file=sys.stderr)
+    warning = (f"agent-kit: the project memory hook failed ({why[:300]}), so this "
+               f"{'stop was not checked for open work' if args.event == 'stop' else 'session started without the project memory (shared rules, who is doing what, handoffs)'}"
+               ". Run `memory.py check` in this repository to see what is broken.")
+    reply = {"systemMessage": warning}
+    if args.event in HOOK_EVENTS:
+        reply["hookSpecificOutput"] = {"hookEventName": HOOK_EVENTS[args.event], "additionalContext": (
+            warning + " Tell the user about this before doing other work, and do not assume the project's learned "
+            "rules are in your context.")}
+    print(json.dumps(reply))
 
 
 def run_hook(args):
@@ -463,11 +485,14 @@ def run_hook(args):
         payload = {}
     root = hook_root(payload)
     d = root / ".agent-kit" / "memory"
-    if not all((d / f).exists() for f in ("sync.md", "learnings.md", "handoff.md")):
+    missing = [f for f in ("sync.md", "learnings.md", "handoff.md") if not (d / f).exists()]
+    if len(missing) == 3:
         return                                         # memory not set up here: stay silent
+    if missing:                                        # set up but incomplete: say so, do not go quiet
+        die(f"the project memory is incomplete: {', '.join(missing)} missing from .agent-kit/memory/")
     tool = hook_tool()
-    if args.event in ("session-start", "subagent-start"):
-        event = "SessionStart" if args.event == "session-start" else "SubagentStart"
+    if args.event in HOOK_EVENTS:
+        event = HOOK_EVENTS[args.event]
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
                                                  "additionalContext": session_context(d, tool)}}))
         return
