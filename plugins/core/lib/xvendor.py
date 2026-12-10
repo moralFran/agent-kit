@@ -1,0 +1,489 @@
+"""Shared helpers for agent-kit flows that hand work to the other vendor's model (Claude <-> Codex).
+
+Used by the pr-review, bug-fix and change-explorer scripts. Import with:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib")); import xvendor as xv
+
+The user's repository is only read: every git command run on it is a read (ls-files, archive, merge-base, rev-parse,
+diff of commits), with GIT_OPTIONAL_LOCKS=0 so not even the index stat cache is refreshed. Snapshots of the working
+tree live in a private "shadow" git repository inside the run folder, and run folders are kept out of git by their
+own .gitignore, never by writing to .git/.
+"""
+import contextlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PROG = "agent-kit"            # set by the caller; prefixes error messages
+PRIOS = ["P0", "P1", "P2", "P3"]
+EXIT_BAD, EXIT_SETUP = 2, 3
+CODEX_DISABLE = ["apps", "browser_use", "browser_use_external", "computer_use", "image_generation", "in_app_browser",
+                 "hooks"]
+KNOWN_KEYS = {"base_branch", "test_command", "lint_command", "allow_commit", "allow_push", "fix_priorities",
+              "verifier_network", "verifier_domains", "timeout_minutes", "language", "worktree_links",
+              "setup_command", "memory_stop_check", "specs_dir", "isolate_commands", "sandbox_write_paths",
+              "skill_routing"}
+BOOL_KEYS = ("allow_commit", "allow_push", "verifier_network", "memory_stop_check", "isolate_commands",
+             "skill_routing")
+PROFILE = ".agent-kit/project.md"
+READ_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+
+def die(msg, code=EXIT_BAD):
+    print(f"{PROG}: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"{PROG}: warning: {msg}", file=sys.stderr)
+
+
+def other(host):
+    return {"claude": "codex", "codex": "claude"}[host]
+
+
+def git(*args, cwd=None, env=None, check=True, strip=True):
+    r = subprocess.run(["git", *args], cwd=cwd, env=env or READ_ENV, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        die(f"git {' '.join(args)} failed: {r.stderr.strip()[-400:]}")
+    return r.stdout.strip() if strip else r.stdout
+
+
+def repo_root():
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, env=READ_ENV)
+    if r.returncode != 0:
+        die("not inside a git repository")
+    return Path(r.stdout.strip())
+
+
+def ref_exists(root, ref):
+    return subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=root, capture_output=True,
+                          env=READ_ENV).returncode == 0
+
+
+def ignored_dir(path):
+    """A folder git ignores through its own .gitignore (`*`), so nothing is ever written to .git/."""
+    path.mkdir(parents=True, exist_ok=True)
+    ign = path / ".gitignore"
+    if not ign.exists():
+        ign.write_text("*\n")
+    return path
+
+
+def runs_dir(root):
+    return ignored_dir(root / ".agent-kit" / "runs")
+
+
+# ------------------------------------------------------------------------------------------------- project profile
+def parse_profile_text(text):
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.S)
+    meta, body = {}, text
+    if m:
+        body = m.group(2)
+        for line in m.group(1).splitlines():
+            if ":" in line and not line.startswith(("#", " ")):
+                k, v = line.split(":", 1)
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]                        # one layer of matching outer quotes only
+                    if line.split(":", 1)[1].strip()[0] == '"':
+                        v = v.replace('\\"', '"')     # "cp \"$X\" y" -> cp "$X" y
+                meta[k.strip()] = {"true": True, "false": False}.get(v.lower(), v)
+    return meta, body
+
+
+def parse_profile(p):
+    return parse_profile_text(p.read_text())
+
+
+def profile_problems(meta):
+    """Errors that would make a flow misbehave. Unknown keys too, since a typo silently drops a rule."""
+    out = [f"unknown key `{k}` (known: {', '.join(sorted(KNOWN_KEYS))})" for k in sorted(set(meta) - KNOWN_KEYS)]
+    for k in BOOL_KEYS:
+        if k in meta and not isinstance(meta[k], bool):
+            out.append(f"`{k}` must be true or false, got `{meta[k]}`")
+    if "fix_priorities" in meta:
+        bad = [x.strip() for x in str(meta["fix_priorities"]).split(",") if x.strip() not in PRIOS]
+        if bad:
+            out.append(f"`fix_priorities` has {bad}; use a comma-separated subset of {PRIOS}")
+    if "timeout_minutes" in meta:
+        try:
+            if int(meta["timeout_minutes"]) <= 0:
+                raise ValueError
+        except ValueError:
+            out.append(f"`timeout_minutes` must be a positive whole number, got `{meta['timeout_minutes']}`")
+    for dom in str(meta.get("verifier_domains") or "").split(","):
+        if dom.strip() and not re.match(r"^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$", dom.strip()):
+            out.append(f"`verifier_domains` entry `{dom.strip()}` is not a host name")
+    for link in split_list(meta.get("worktree_links")):
+        if link.startswith("/") or ".." in Path(link).parts:
+            out.append(f"`worktree_links` entry `{link}` must be a path inside the repository")
+    if "ASK" in [str(v) for v in meta.values()]:
+        out.append("a key is still `ASK`: finish the profile with the user")
+    return out
+
+
+def split_list(value):
+    return [x.strip() for x in str(value or "").split(",") if x.strip()]
+
+
+def normalize_profile(meta):
+    meta["fix_priorities"] = split_list(meta.get("fix_priorities") or "P0,P1,P2")
+    meta["verifier_domains"] = split_list(meta.get("verifier_domains"))
+    meta["verifier_network"] = bool(meta.get("verifier_network")) or bool(meta["verifier_domains"])
+    meta["timeout_minutes"] = int(meta.get("timeout_minutes") or 30)
+    meta["worktree_links"] = split_list(meta.get("worktree_links"))
+    meta["isolate_commands"] = meta.get("isolate_commands", True) is not False
+    meta["sandbox_write_paths"] = [os.path.expanduser(x) for x in split_list(meta.get("sandbox_write_paths"))]
+    return meta
+
+
+def load_profile(root):
+    """The working tree's profile, for the user's own checkout (doctor, start-up checks)."""
+    p = root / PROFILE
+    if not p.exists():
+        die(f"no project profile at {p}. Create it first with the core:project-profile skill.", EXIT_SETUP)
+    meta, body = parse_profile(p)
+    problems = profile_problems(meta)
+    if problems:
+        die(f"{p} has problems:\n- " + "\n- ".join(problems))
+    return normalize_profile(meta), body, p.read_text()
+
+
+def show_file(root, commit, path):
+    r = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=root, capture_output=True, text=True, env=READ_ENV)
+    return r.stdout if r.returncode == 0 else None
+
+
+def trusted_profile(root, base_commit):
+    """The profile whose commands (setup_command, test_command) may run during a review or fix.
+
+    The commits under review (base_commit..HEAD) must not choose the commands that check them: if they add or change
+    the profile, the version at base_commit is used, and a profile that exists only because of those commits is
+    refused. Uncommitted edits and an untracked profile are the user's own and are used as they are."""
+    at_base = show_file(root, base_commit, PROFILE)
+    at_head = show_file(root, "HEAD", PROFILE) if ref_exists(root, "HEAD") else None
+    local = root / PROFILE
+    if at_head != at_base:
+        if at_base is None:
+            die(f"{PROFILE} arrives with the commits under review (it is not in {base_commit[:10]}), so its commands "
+                "are not trusted. Add the profile on the base branch first, or keep your own untracked copy.")
+        warn(f"the commits under review change {PROFILE}; using its version at {base_commit[:10]}, so the change "
+             "cannot choose the commands that check it")
+        text = at_base
+    elif local.exists():
+        text = local.read_text()
+    elif at_base is not None:
+        text = at_base
+    else:
+        die(f"no project profile at {local}. Create it first with the core:project-profile skill.", EXIT_SETUP)
+    meta, body = parse_profile_text(text)
+    problems = profile_problems(meta)
+    if problems:
+        die("the project profile has problems:\n- " + "\n- ".join(problems))
+    return normalize_profile(meta), body, text
+
+
+def default_base(root):
+    r = subprocess.run(["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd=root,
+                       capture_output=True, text=True, env=READ_ENV)
+    if r.returncode == 0:
+        return r.stdout.strip().replace("refs/remotes/", "")
+    for cand in ("main", "master", "origin/main", "origin/master"):
+        if ref_exists(root, cand):
+            return cand
+    die("could not find the base branch; pass --base or set base_branch in .agent-kit/project.md")
+
+
+def resolve_ref(root, ref):
+    for cand in (ref, f"origin/{ref}"):
+        if ref_exists(root, cand):
+            return cand
+    die(f"base '{ref}' not found locally (try: git fetch origin {ref})")
+
+
+# ------------------------------------------------------------------------------------------------------ shadow repo
+def git_path(root, name):
+    """Absolute path of a file inside the user's git directory (works for linked worktrees too)."""
+    p = Path(git("rev-parse", "--git-path", name, cwd=root))
+    return p if p.is_absolute() else (root / p).resolve()
+
+
+class Shadow:
+    """A private bare git repository inside a run folder. The tree of a base commit is copied in from the user's
+    repository with commands that only read it (`rev-list`, `pack-objects --stdout`), and snapshots of the user's
+    working tree are taken with the shadow's own index. The shadow never points into the user's object store, so git
+    never writes there, not even to refresh an object's timestamp."""
+
+    CONF = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.quotePath=false",
+            "-c", "gc.auto=0"]
+
+    def __init__(self, run_dir, root):
+        self.dir = Path(run_dir) / "shadow.git"
+        self.root = root
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update({"GIT_DIR": str(self.dir), "GIT_AUTHOR_NAME": "agent-kit", "GIT_AUTHOR_EMAIL": "agent-kit@local",
+                         "GIT_COMMITTER_NAME": "agent-kit", "GIT_COMMITTER_EMAIL": "agent-kit@local"})
+
+    def g(self, *args, work_tree=None, strip=True):
+        env = {**self.env, "GIT_WORK_TREE": str(work_tree)} if work_tree else self.env
+        return git(*self.CONF, *args, cwd=work_tree or self.dir, env=env, strip=strip)
+
+    def init(self):
+        git("init", "-q", "--bare", str(self.dir), env=self.env)
+        return self
+
+    def import_commit(self, ref, label):
+        """A shadow commit with the same tree as `ref` in the user's repository (no parent, no user history)."""
+        tree = git("rev-parse", f"{ref}^{{tree}}", cwd=self.root)
+        objs = subprocess.run(["git", "rev-list", "--objects", tree], cwd=self.root, capture_output=True,
+                              env=READ_ENV)
+        if objs.returncode != 0:
+            die(f"git rev-list {ref} failed: {objs.stderr.decode(errors='replace')[-300:]}")
+        pack = subprocess.run(["git", "pack-objects", "--stdout", "--window=0", "-q"], input=objs.stdout,
+                              cwd=self.root, capture_output=True, env=READ_ENV)
+        if pack.returncode != 0:
+            die(f"git pack-objects failed: {pack.stderr.decode(errors='replace')[-300:]}")
+        r = subprocess.run(["git", "index-pack", "--stdin"], input=pack.stdout, cwd=self.dir, capture_output=True,
+                           env=self.env)
+        if r.returncode != 0:
+            die(f"git index-pack failed in the shadow: {r.stderr.decode(errors='replace')[-300:]}")
+        return self._commit(tree, None, label)
+
+    def capture_tree(self, label, parent):
+        """Snapshot of the user's working tree as it is now (uncommitted and untracked files included; ignored files
+        and the user's info/exclude respected), as a child of `parent` (a shadow commit)."""
+        user_exclude = git_path(self.root, "info/exclude")
+        mine = self.dir / "info" / "exclude"
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        mine.write_text(user_exclude.read_text() if user_exclude.exists() else "")
+        self.g("add", "-A", "--", ".", work_tree=self.root)
+        return self._commit(self.g("write-tree"), parent, label)
+
+    def _commit(self, tree, parent, label):
+        commit = self.g("commit-tree", tree, *(["-p", parent] if parent else []), "-m", label)
+        n = len(self.g("for-each-ref", "refs/snapshots/").splitlines())
+        self.g("update-ref", f"refs/snapshots/{n}", commit)    # keeps every snapshot reachable in the shadow
+        return commit
+
+    def diff(self, *args):
+        return self.g("diff", *args, strip=False).rstrip("\n")
+
+    def names(self, *args):
+        """Changed paths between two commits, exactly as stored (no quoting of non-ASCII names)."""
+        return [p for p in self.g("diff", "--name-only", "-z", *args, strip=False).split("\0") if p]
+
+    def base_of(self, commit):
+        """The imported base a snapshot was taken on top of (the snapshot itself for an imported commit)."""
+        parents = self.g("rev-list", "--parents", "-n", "1", commit).split()[1:]
+        return parents[0] if parents else commit
+
+    def same_tree(self, a, b):
+        return self.g("rev-parse", f"{a}^{{tree}}") == self.g("rev-parse", f"{b}^{{tree}}")
+
+    def stat(self, a, b):
+        return self.diff("--stat", a, b) if not self.same_tree(a, b) else ""
+
+
+@contextlib.contextmanager
+def copy_of(shadow, commit, meta, root, prefix="agent-kit-", inputs=(".verify-input/",)):
+    """A throwaway checkout of a snapshot: a new repository that reads the shadow's objects, with the base as branch
+    `base` (so `git diff base` shows the whole change), the profile's worktree_links symlinked in from the user's
+    checkout and its setup_command run, isolated. Removed on exit."""
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    wt = tmp / "repo"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        git("init", "-q", str(wt), env=env)
+        (wt / ".git" / "objects" / "info" / "alternates").write_text(str(shadow.dir / "objects") + "\n")
+        git("-c", "advice.detachedHead=false", "checkout", "-q", "--detach", commit, cwd=wt, env=env)
+        git("update-ref", "refs/heads/base", shadow.base_of(commit), cwd=wt, env=env)
+        exclude = list(inputs)
+        for link in meta.get("worktree_links") or []:
+            src, dest = root / link, wt / link
+            if src.exists() and not os.path.lexists(dest):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.symlink_to(src, target_is_directory=src.is_dir())
+            exclude.append(link.rstrip("/"))
+        with open(wt / ".git" / "info" / "exclude", "a") as f:      # the throwaway repository's own file
+            f.write("\n".join(exclude) + "\n")
+        if meta.get("setup_command"):
+            code, out = run_isolated(meta["setup_command"], wt, meta, meta["timeout_minutes"] * 60,
+                                     env={**os.environ, "AGENT_KIT_SOURCE_ROOT": str(root)})
+            if code != 0:
+                die(f"setup_command `{meta['setup_command']}` failed in the throwaway copy (exit {code}):\n{out}")
+        git("add", "-A", cwd=wt, env=env)                  # files made by the setup are not the verifier's
+        (wt / ".git" / "agent-kit-baseline").write_text(git("write-tree", cwd=wt, env=env))
+        git("reset", "-q", cwd=wt, env=env)
+        yield wt
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def changed_files(wt, base_commit):
+    """Files the verifier added or changed in its copy, as a patch (inputs and links are excluded). Runs in the
+    throwaway repository only."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    marker = wt / ".git" / "agent-kit-baseline"
+    baseline = marker.read_text().strip() if marker.exists() else base_commit
+    git("add", "-A", cwd=wt, env=env)
+    return git("diff", "--cached", baseline, cwd=wt, env=env, strip=False).rstrip("\n")
+
+
+# ------------------------------------------------------------------------------------------------- running commands
+def shell_argv(cmd):
+    """bash with pipefail when available, so `tests | tee log` fails when the tests fail."""
+    bash = shutil.which("bash")
+    return [bash, "-o", "pipefail", "-c", cmd] if bash else ["sh", "-c", cmd]
+
+
+def run_shell(cmd, cwd, timeout, wrapper=(), env=None):
+    """(exit code, last lines of output). Exit 124 on timeout."""
+    try:
+        r = subprocess.run([*wrapper, *shell_argv(cmd)], cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, env=env)
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout} s"
+    return r.returncode, "\n".join((r.stdout + r.stderr).strip().splitlines()[-25:])
+
+
+def sandbox_profile(writable, network):
+    def q(p):
+        return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    paths = " ".join(f"(subpath {q(Path(p).resolve())})" for p in writable)
+    rules = ["(version 1)", "(allow default)", "(deny file-write*)",
+             f'(allow file-write* {paths} (literal "/dev/null") (regex #"^/dev/(tty|fd/|dtrace)"))']
+    if not network:
+        rules += ["(deny network-outbound (remote ip))", '(allow network-outbound (remote ip "localhost:*"))']
+    return "\n".join(rules)
+
+
+def run_isolated(cmd, cwd, meta, timeout, env=None):
+    """Runs a command from the profile or from the author (setup, tests) with the same limits as the verifier:
+    writes only inside `cwd`, the temp folders and `sandbox_write_paths`; no internet unless verifier_network
+    (localhost stays reachable for emulators). macOS sandbox-exec; `isolate_commands: false` turns it off.
+    The setup command also gets AGENT_KIT_SOURCE_ROOT, the user's checkout, to copy local caches from (read-only)."""
+    if not meta.get("isolate_commands", True):
+        return run_shell(cmd, cwd, timeout, env=env)
+    if sys.platform != "darwin" or not shutil.which("sandbox-exec"):
+        die("isolating commands needs sandbox-exec (macOS). On other systems set `isolate_commands: false` in "
+            ".agent-kit/project.md to run setup and tests without isolation.")
+    tmpdirs = {tempfile.gettempdir(), "/private/tmp", "/private/var/folders"}
+    writable = [cwd, *tmpdirs, *meta.get("sandbox_write_paths", [])]
+    code, out = run_shell(cmd, cwd, timeout, env=env,
+                          wrapper=["sandbox-exec", "-p", sandbox_profile(writable, meta.get("verifier_network"))])
+    if code != 0 and "sandbox_apply" in out:
+        die("cannot isolate commands from inside another sandbox (Codex or Claude Code sandboxed shell). Run this "
+            "script outside the sandbox (escalated), as the skill says; the verifier call needs that anyway.")
+    return code, out
+
+
+# ------------------------------------------------------------------------------------------------- other vendor
+def verifier_logged_in(verifier):
+    """(ok, detail) from the CLI's own status command. It reads stored credentials; only live_ping proves they work."""
+    if not shutil.which(verifier):
+        return False, f"`{verifier}` is not on PATH"
+    cmd = ["codex", "login", "status"] if verifier == "codex" else ["claude", "auth", "status"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return False, f"`{' '.join(cmd)}` did not answer in 60 s"
+    if verifier == "claude":
+        try:
+            ok = bool(json.loads(r.stdout).get("loggedIn"))
+        except ValueError:
+            ok = False
+        return ok, "logged in" if ok else "not logged in: run `claude auth login`"
+    ok = r.returncode == 0 and "logged in" in (r.stdout + r.stderr).lower()
+    return ok, (r.stdout.strip() or r.stderr.strip())[:120] if ok else "not logged in: run `codex login`"
+
+
+def require_verifier(verifier, host, doctor_hint):
+    ok, detail = verifier_logged_in(verifier)
+    if not ok:
+        die(f"the verifier ({verifier}) cannot run: {detail}. Run `{doctor_hint} --host {host}` for details.")
+
+
+def live_ping(verifier):
+    """The smallest real call to the verifier: proves the login works (a revoked token passes the status check)."""
+    prompt = "Reply with the single word OK."
+    with tempfile.TemporaryDirectory(prefix="agent-kit-ping-") as tmp:
+        if verifier == "codex":
+            cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
+                   "-c", 'model_reasoning_effort="low"', "--disable", "apps", prompt]
+            env = None
+        else:
+            cmd = ["claude", "-p", "--model", "claude-haiku-5-5", "--tools", "", "--strict-mcp-config",
+                   "--no-session-persistence", "--setting-sources", "user", prompt]
+            env = clean_env()
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, cwd=tmp, env=env,
+                               stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return False, "no answer in 180 s"
+    if r.returncode == 0 and "OK" in r.stdout:
+        return True, "answered"
+    return False, (r.stderr.strip() or r.stdout.strip())[-200:] or f"exit {r.returncode}"
+
+
+def clean_env():
+    """The environment for a `claude` child process: no API key, so it uses the plan login and bills nothing."""
+    return {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+
+
+def run_verifier(verifier, wt, prompt, schema, meta, out_dir, timeout):
+    """Runs the other vendor in `wt` with tools on, sandboxed to that copy, and returns its JSON report.
+    Codex: workspace-write sandbox, connectors and browser off. Claude: Bash sandbox (fails if unavailable),
+    dontAsk mode, no web tools, no MCP, no commit or push, plan login."""
+    log = out_dir / "verifier.log"
+    if verifier == "codex":
+        schema_file, last = out_dir / "verify-schema.json", out_dir / "verify-last.json"
+        schema_file.write_text(json.dumps(schema))
+        cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "-C", str(wt), "--sandbox",
+               "workspace-write", "-c", 'model_reasoning_effort="high"', "--output-schema", str(schema_file),
+               "-o", str(last), "--json"]
+        if meta["verifier_network"]:
+            cmd += ["-c", "sandbox_workspace_write.network_access=true"]
+        for feat in CODEX_DISABLE:
+            cmd += ["--disable", feat]
+        cmd.append("-")
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+        log.write_text(r.stdout[-200000:] + "\n--- stderr ---\n" + r.stderr[-20000:])
+        if r.returncode != 0:
+            die(f"codex exited {r.returncode}: {r.stderr.strip()[-400:]}")
+        try:
+            return json.loads(last.read_text())
+        except (OSError, ValueError) as e:
+            die(f"codex gave no valid JSON report: {e}")
+    settings = {"sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+                            "network": {"allowedDomains": meta["verifier_domains"]}}}
+    cmd = ["claude", "-p", "--model", os.environ.get("AGENT_KIT_CLAUDE_MODEL", "claude-opus-5-5"),
+           "--effort", "high", "--permission-mode", "dontAsk", "--allowedTools", "Read,Grep,Glob,Bash,Write,Edit",
+           "--disallowedTools", "WebFetch,WebSearch,Bash(git push *),Bash(git commit *)",
+           "--strict-mcp-config", "--setting-sources", "user", "--no-session-persistence",
+           "--settings", json.dumps(settings), "--output-format", "json", "--json-schema", json.dumps(schema)]
+    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=wt, env=clean_env())
+    log.write_text(r.stdout[-200000:] + "\n--- stderr ---\n" + r.stderr[-20000:])
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        die(f"claude exited {r.returncode} without JSON: {r.stderr.strip()[-400:]}")
+    if out.get("is_error") or not out.get("structured_output"):
+        die(f"claude gave no valid JSON report: {str(out.get('result'))[:400]}")
+    return out["structured_output"]
+
+
+def copy_writing_rules(skills_dir, dest):
+    """Gives the verifier the kit's writing rules (unslop), when the skill is installed."""
+    unslop = skills_dir / "unslop"
+    if unslop.is_dir():
+        shutil.copyfile(unslop / "SKILL.md", dest / "unslop.md")
+        shutil.copyfile(unslop / "patterns.md", dest / "unslop-patterns.md")
+
+
+def cell(s):
+    return str(s).replace("|", "\\|").replace("\n", " ")

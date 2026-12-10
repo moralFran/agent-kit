@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Cross-vendor PR review helper for the agent-kit skill core:pr-review.
+
+The host agent (Claude Code or Codex) writes the review; this script hands it to the other vendor for verification
+in a throwaway copy of the repository, keeps count of the rounds, and says when the loop is done or needs a human.
+The user's repository is only read: snapshots live in a private repository inside the run folder.
+
+    pr_review.py start  --host claude|codex [--base REF]   create a run for the current branch
+    pr_review.py verify [--run DIR]                         one verification round by the other vendor
+    pr_review.py status [--run DIR]
+    pr_review.py doctor --host claude|codex [--live] [--run-tests]   is this repository ready for a review?
+
+Exit codes: 0 agreed (done) · 10 work left for the author · 20 human gate · 2 bad input · 3 no project profile ·
+4 round limit already reached.
+
+Run files (under <repo>/.agent-kit/runs/pr-review-<run>/; the runs folder ignores itself through its own .gitignore):
+findings.json (written by the author) · review.md · round-N.verify.json/.md · round-N.verifier-files.patch ·
+PR-REVIEW.md (current consolidated state) · HUMAN-GATE.md · state.json · shadow.git (the snapshots)
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SKILL.parent.parent / "lib"))
+import xvendor as xv  # noqa: E402
+
+xv.PROG = "pr_review"
+die, git = xv.die, xv.git
+MAX_ROUNDS = 3
+AXES = ["clean-code", "maintainability", "scalability", "security"]
+PRIOS = xv.PRIOS
+STATUSES = ["open", "fixed", "withdrawn", "deferred"]
+EXIT_AGREED, EXIT_BAD, EXIT_SETUP, EXIT_LIMIT, EXIT_WORK, EXIT_GATE = 0, 2, 3, 4, 10, 20
+
+S = {"type": "string"}
+VERIFY_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["findings", "missed", "regressions", "tests_run", "summary"],
+    "properties": {
+        "findings": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["id", "verdict", "priority_ok", "proposed_priority", "fix_status", "evidence", "commands"],
+            "properties": {
+                "id": S,
+                "verdict": {"type": "string", "enum": ["confirmed", "partial", "refuted", "unverifiable"]},
+                "priority_ok": {"type": "boolean"},
+                "proposed_priority": {"type": "string", "enum": [""] + PRIOS},
+                "fix_status": {"type": "string", "enum": ["not_claimed", "verified", "incomplete", "regressed"]},
+                "evidence": S, "commands": {"type": "array", "items": S}}}},
+        "missed": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["title", "priority", "axis", "location", "evidence"],
+            "properties": {"title": S, "priority": {"type": "string", "enum": ["P0", "P1"]},
+                           "axis": {"type": "string", "enum": AXES}, "location": S, "evidence": S}}},
+        "regressions": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["title", "location", "evidence"],
+            "properties": {"title": S, "location": S, "evidence": S}}},
+        "tests_run": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["command", "result", "notes"],
+            "properties": {"command": S, "result": {"type": "string", "enum": ["pass", "fail", "error", "not_run"]},
+                           "notes": S}}},
+        "summary": S}}
+
+
+# ------------------------------------------------------------------------------------------------------------- runs
+def run_dir(root, given):
+    if given:
+        d = Path(given)
+        return d if d.is_absolute() else root / d
+    runs = sorted((root / ".agent-kit" / "runs").glob("pr-review-*/state.json"), key=lambda p: p.stat().st_mtime)
+    if not runs:
+        die("no run yet; start one with: pr_review.py start --host claude|codex")
+    return runs[-1].parent
+
+
+def load_state(d):
+    return json.loads((d / "state.json").read_text())
+
+
+def save_state(d, st):
+    (d / "state.json").write_text(json.dumps(st, indent=2) + "\n")
+
+
+def start(args):
+    root = xv.repo_root()
+    host, verifier = args.host, xv.other(args.host)
+    local = root / xv.PROFILE
+    local_meta = xv.parse_profile(local)[0] if local.exists() else {}
+    base = xv.resolve_ref(root, args.base or local_meta.get("base_branch") or xv.default_base(root))
+    merge_base = git("merge-base", base, "HEAD", cwd=root)
+    xv.trusted_profile(root, merge_base)                  # refuses a profile that arrives with the change
+    xv.require_verifier(verifier, host, "pr_review.py doctor")
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
+    rid = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") + "-" + time.strftime("%Y%m%d-%H%M%S")
+    d = xv.runs_dir(root) / f"pr-review-{rid}"
+    d.mkdir(parents=True)
+    shadow = xv.Shadow(d, root).init()
+    base_snap = shadow.import_commit(merge_base, f"base {base} at {merge_base[:10]}")
+    s0 = shadow.capture_tree("pr-review snapshot 0", base_snap)
+    diff = shadow.diff(base_snap, s0)
+    if not diff.strip():
+        shutil.rmtree(d)
+        die(f"no changes between {base} and the current state: nothing to review")
+    (d / "pr.diff").write_text(diff + "\n")
+    files = shadow.diff("--name-status", base_snap, s0)
+    (d / "changed-files.txt").write_text(files + "\n")
+    st = {"host": host, "verifier": verifier, "branch": branch, "base": base, "merge_base": merge_base,
+          "base_snapshot": base_snap, "head": git("rev-parse", "HEAD", cwd=root), "snapshots": [s0], "round": 0, "status": "reviewing",
+          "finding_ids": [], "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+    save_state(d, st)
+    print(f"run: {d}")
+    print(f"branch {branch} vs {base} (merge base {merge_base[:10]}); {len(files.splitlines())} file(s) changed")
+    print(f"diff: {d / 'pr.diff'}")
+    print(f"verifier: {verifier}")
+    print(f"next: write {d / 'findings.json'} (format in guidelines.md), then run: pr_review.py verify")
+
+
+# ------------------------------------------------------------------------------------------------------- findings
+def load_findings(d):
+    p = d / "findings.json"
+    if not p.exists():
+        die(f"missing {p}: write the review first")
+    try:
+        data = json.loads(p.read_text())
+    except ValueError as e:
+        die(f"findings.json is not valid JSON: {e}")
+    errs, ids = [], set()
+    if not isinstance(data.get("summary"), str):
+        errs.append("summary: missing or not a string")
+    fs = data.get("findings")
+    if not isinstance(fs, list):
+        die("findings.json: `findings` must be a list")
+    for i, f in enumerate(fs):
+        where = f"findings[{i}]"
+        for k in ("id", "priority", "axis", "title", "location", "problem", "impact", "evidence", "fix", "status",
+                  "response"):
+            if not isinstance(f.get(k), str):
+                errs.append(f"{where}.{k}: missing or not a string")
+        if not isinstance(f.get("fix_files", []), list):
+            errs.append(f"{where}.fix_files: must be a list")
+        if f.get("priority") not in PRIOS:
+            errs.append(f"{where}.priority: one of {PRIOS}")
+        if f.get("axis") not in AXES:
+            errs.append(f"{where}.axis: one of {AXES}")
+        if f.get("status") not in STATUSES:
+            errs.append(f"{where}.status: one of {STATUSES}")
+        if f.get("id") in ids:
+            errs.append(f"{where}.id: duplicate {f.get('id')}")
+        ids.add(f.get("id"))
+        if f.get("status") == "fixed" and not f.get("fix_files"):
+            errs.append(f"{where}: status fixed needs fix_files")
+    if errs:
+        die("findings.json has problems:\n- " + "\n- ".join(errs))
+    return data
+
+
+def render_review(d, data):
+    cell = xv.cell
+    lines = ["# Review", "", data["summary"], "", "| ID | Priority | Axis | Title | Location | Status |",
+             "|---|---|---|---|---|---|"]
+    for f in data["findings"]:
+        lines.append(f"| {f['id']} | {f['priority']} | {f['axis']} | {cell(f['title'])} | `{cell(f['location'])}` "
+                     f"| {f['status']} |")
+    for f in data["findings"]:
+        lines += ["", f"## {f['id']} · {f['priority']} · {f['axis']} · {f['title']}", "",
+                  f"- **Location:** `{f['location']}`", f"- **Problem:** {f['problem']}",
+                  f"- **Impact:** {f['impact']}", f"- **Evidence:** {f['evidence']}", f"- **Fix:** {f['fix']}",
+                  f"- **Status:** {f['status']}"]
+        if f.get("response"):
+            lines.append(f"- **Author's response:** {f['response']}")
+        if f.get("fix_files"):
+            lines.append(f"- **Files changed:** {', '.join(f['fix_files'])}")
+    (d / "review.md").write_text("\n".join(lines) + "\n")
+
+
+# --------------------------------------------------------------------------------------------------------- verifier
+def build_prompt(round_no, verifier_name):
+    head = (SKILL / "verifier.md").read_text()
+    return (f"{head}\n\n## This run\n- Round {round_no} of at most {MAX_ROUNDS}.\n"
+            f"- You are {verifier_name}, verifying a review written by the other vendor's model.\n"
+            "- Inputs are in `.verify-input/` in the current directory.\n"
+            "- Reply with the JSON report only.\n")
+
+
+def evaluate(data, report, meta, known_ids=()):
+    """Returns (discrepancies, pending, deferrals): lists of human-readable lines.
+
+    A finding seen in an earlier round can never leave findings.json: it must stay, with its outcome as status.
+    Withdrawn and deferred findings are verified too: withdrawing one the verifier confirms is a discrepancy, and
+    deferring a confirmed finding in fix_priorities is the user's call (human gate)."""
+    disc, pending, deferrals = [], [], []
+    current = {f["id"] for f in data["findings"]}
+    for fid in sorted(set(known_ids) - current):
+        disc.append(f"{fid}: was in an earlier round and is missing from findings.json; keep it, with status "
+                    "fixed, withdrawn (reason in `response`) or deferred")
+    by_id = {v["id"]: v for v in report["findings"]}
+    for f in data["findings"]:
+        v = by_id.get(f["id"])
+        if v is None:
+            disc.append(f"{f['id']}: the verifier did not report on it")
+            continue
+        if f["status"] == "withdrawn":
+            if v["verdict"] == "confirmed":
+                disc.append(f"{f['id']}: withdrawn by the author, but the verifier confirms it")
+            continue
+        if f["status"] == "deferred":
+            if v["verdict"] == "confirmed" and f["priority"] in meta["fix_priorities"]:
+                deferrals.append(f"{f['id']}: confirmed {f['priority']} deferred by the author; only the user can "
+                                 f"defer a {f['priority']} (reason given: {f['response'] or 'none'})")
+            continue
+        if v["verdict"] != "confirmed":
+            disc.append(f"{f['id']}: verifier says {v['verdict']}")
+        elif not v["priority_ok"]:
+            disc.append(f"{f['id']}: verifier proposes {v['proposed_priority'] or 'another priority'} "
+                        f"instead of {f['priority']}")
+        if f["status"] == "fixed" and v["fix_status"] != "verified":
+            disc.append(f"{f['id']}: fix is {v['fix_status']}")
+        if v["verdict"] == "confirmed" and f["status"] == "open" and f["priority"] in meta["fix_priorities"]:
+            pending.append(f"{f['id']}: confirmed {f['priority']}, not fixed yet")
+    for m in report["missed"]:
+        disc.append(f"missed {m['priority']}: {m['title']} ({m['location']})")
+    for g in report["regressions"]:
+        disc.append(f"regression: {g['title']} ({g['location']})")
+    return disc, pending, deferrals
+
+
+def render_verification(d, n, report, disc, pending):
+    cell = xv.cell
+    lines = [f"# Verification round {n}", "", report["summary"], "",
+             "| ID | Verdict | Priority OK | Proposed | Fix | Evidence |", "|---|---|---|---|---|---|"]
+    for v in report["findings"]:
+        lines.append(f"| {v['id']} | {v['verdict']} | {'yes' if v['priority_ok'] else 'no'} | "
+                     f"{v['proposed_priority'] or '—'} | {v['fix_status']} | {cell(v['evidence'])[:400]} |")
+    if report["missed"]:
+        lines += ["", "## Missed (P0/P1)"] + [f"- **{m['priority']} · {m['axis']} · {m['title']}** "
+                                               f"(`{m['location']}`): {m['evidence']}" for m in report["missed"]]
+    if report["regressions"]:
+        lines += ["", "## Regressions from the fixes"] + [f"- **{g['title']}** (`{g['location']}`): {g['evidence']}"
+                                                          for g in report["regressions"]]
+    if report["tests_run"]:
+        lines += ["", "## Commands run", "", "| Command | Result | Notes |", "|---|---|---|"]
+        lines += [f"| `{cell(t['command'])}` | {t['result']} | {cell(t['notes'])[:300]} |" for t in report["tests_run"]]
+    lines += ["", "## Open items for the author"] + ([f"- {x}" for x in disc + pending] or ["- none"])
+    (d / f"round-{n}.verify.md").write_text("\n".join(lines) + "\n")
+
+
+def render_summary(d, st, data, report, disc, pending, shadow):
+    cell = xv.cell
+    status = {"agreed": "Agreed: done", "work": f"In progress (after round {st['round']})",
+              "human_gate": "Needs a human decision"}[st["status"]]
+    verdicts = {v["id"]: v for v in report["findings"]} if report else {}
+    s0, sn = st["snapshots"][0], st["snapshots"][-1]
+    stat = shadow.stat(s0, sn) if s0 != sn else ""
+    lines = [f"# PR review · {st['branch']} vs {st['base']}", "",
+             f"- **Status:** {status}",
+             f"- **Reviewer:** {st['host']} · **verifier:** {st['verifier']} · **rounds:** {st['round']} of {MAX_ROUNDS}",
+             "", "## Summary", "", data["summary"], "",
+             "## Findings", "", "| ID | Priority | Axis | Title | Status | Verifier | Fix check |",
+             "|---|---|---|---|---|---|---|"]
+    for f in data["findings"]:
+        v = verdicts.get(f["id"], {})
+        lines.append(f"| {f['id']} | {f['priority']} | {f['axis']} | {cell(f['title'])} | {f['status']} | "
+                     f"{v.get('verdict', '—')} | {v.get('fix_status', '—')} |")
+    lines += ["", "## Open items"] + ([f"- {x}" for x in disc + pending] or ["- none"])
+    if stat:
+        lines += ["", "## Code changed by the review fixes (not committed by this tool)", "", "```", stat, "```"]
+    lines += ["", f"Details: `review.md`, `round-*.verify.md`, `round-*.verifier-files.patch` in {d.name}/."]
+    (d / "PR-REVIEW.md").write_text("\n".join(lines) + "\n")
+    if st["status"] == "human_gate":
+        why = (f"After {MAX_ROUNDS} verification rounds the reviewers still disagree on:" if st["round"] >= MAX_ROUNDS
+               else "The reviewers agree on the rest; these items need the user's decision:")
+        gate = ["# Human gate", "", why, ""]
+        for x in disc + pending:
+            gate.append(f"- {x}")
+        gate += ["", "Decide each item: accept the finding (and its fix), reject it, or defer it. The author's "
+                 "position is in `review.md`; the verifier's evidence is in the last `round-N.verify.md`."]
+        (d / "HUMAN-GATE.md").write_text("\n".join(gate) + "\n")
+
+
+def verify(args):
+    root = xv.repo_root()
+    d = run_dir(root, args.run)
+    st = load_state(d)
+    meta, _, profile_text = xv.trusted_profile(root, st["merge_base"])
+    shadow = xv.Shadow(d, root)
+    if st["round"] >= MAX_ROUNDS:
+        die(f"round limit ({MAX_ROUNDS}) already reached: see {d / 'HUMAN-GATE.md'}", EXIT_LIMIT)
+    data = load_findings(d)
+    render_review(d, data)
+    n = st["round"] + 1
+    prev = st["snapshots"][-1]
+    sn = shadow.capture_tree(f"pr-review snapshot {n}", st["base_snapshot"])
+    t0 = time.time()
+    with xv.copy_of(shadow, sn, meta, root, prefix="pr-review-") as wt:
+        inp = wt / ".verify-input"
+        inp.mkdir()
+        shutil.copyfile(d / "findings.json", inp / "findings.json")
+        shutil.copyfile(d / "pr.diff", inp / "pr.diff")
+        (inp / "fixes.diff").write_text(shadow.diff(st["snapshots"][0], sn) + "\n")
+        (inp / "fixes-this-round.diff").write_text(shadow.diff(prev, sn) + "\n")
+        if n > 1:
+            shutil.copyfile(d / f"round-{n - 1}.verify.json", inp / "previous-verification.json")
+        (inp / "project.md").write_text(profile_text)
+        shutil.copyfile(SKILL / "guidelines.md", inp / "guidelines.md")
+        xv.copy_writing_rules(SKILL.parent, inp)
+        print(f"round {n}: {st['verifier']} is verifying in {wt} (timeout {meta['timeout_minutes']} min)...",
+              flush=True)
+        try:
+            report = xv.run_verifier(st["verifier"], wt, build_prompt(n, st["verifier"]), VERIFY_SCHEMA, meta, d,
+                                     meta["timeout_minutes"] * 60)
+        except subprocess.TimeoutExpired:
+            die(f"the verifier did not finish in {meta['timeout_minutes']} minutes")
+        (d / f"round-{n}.verify.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        patch = xv.changed_files(wt, sn)
+        if patch.strip():
+            (d / f"round-{n}.verifier-files.patch").write_text(patch + "\n")
+    disc, pending, deferrals = evaluate(data, report, meta, st.get("finding_ids", []))
+    pending = pending + deferrals
+    render_verification(d, n, report, disc, pending)
+    st["round"] = n
+    st["snapshots"].append(sn)
+    st["finding_ids"] = sorted(set(st.get("finding_ids", [])) | {f["id"] for f in data["findings"]})
+    if not (disc or pending):
+        st["status"] = "agreed"
+    elif n >= MAX_ROUNDS or (not disc and len(pending) == len(deferrals)):
+        st["status"] = "human_gate"            # out of rounds, or only the user's decisions are left
+    else:
+        st["status"] = "work"
+    st.setdefault("history", []).append({"round": n, "secs": round(time.time() - t0), "discrepancies": len(disc),
+                                         "pending_fixes": len(pending)})
+    save_state(d, st)
+    render_summary(d, st, data, report, disc, pending, shadow)
+    print(f"round {n} done in {round(time.time() - t0)} s: {len(disc)} discrepancy(ies), {len(pending)} pending fix(es)")
+    for x in disc + pending:
+        print(f"  - {x}")
+    print(f"report: {d / f'round-{n}.verify.md'}  ·  summary: {d / 'PR-REVIEW.md'}")
+    if st["status"] == "agreed":
+        print("status: agreed: the loop is done")
+        sys.exit(EXIT_AGREED)
+    if st["status"] == "human_gate":
+        print(f"status: human gate: present {d / 'HUMAN-GATE.md'} to the user")
+        sys.exit(EXIT_GATE)
+    print(f"status: work left: address the items, update findings.json, then verify again "
+          f"({MAX_ROUNDS - n} round(s) left)")
+    sys.exit(EXIT_WORK)
+
+
+# ----------------------------------------------------------------------------------------------------------- doctor
+def doctor(args):
+    rows = []
+
+    def add(level, check, detail=""):
+        rows.append((level, check, detail))
+
+    def report():
+        marks = {"ok": "ok  ", "warn": "warn", "fail": "FAIL"}
+        for level, check, detail in rows:
+            print(f"[{marks[level]}] {check}" + (f": {detail}" if detail else ""))
+        failed = sum(1 for r in rows if r[0] == "fail")
+        print(f"doctor: {'ready' if not failed else f'{failed} problem(s) to fix before a review'}")
+        sys.exit(1 if failed else 0)
+
+    add("ok" if sys.version_info >= (3, 9) else "fail", "python 3.9 or later", sys.version.split()[0])
+    if not shutil.which("git"):
+        add("fail", "git on PATH")
+        report()
+    gv = re.search(r"(\d+)\.(\d+)", subprocess.run(["git", "--version"], capture_output=True, text=True).stdout)
+    add("ok" if gv and (int(gv.group(1)), int(gv.group(2))) >= (2, 17) else "fail", "git 2.17 or later",
+        gv.group(0) if gv else "unknown")
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if r.returncode != 0:
+        add("fail", "inside a git repository", "run this from the repository you want reviewed")
+        report()
+    root = Path(r.stdout.strip())
+    has_head = xv.ref_exists(root, "HEAD")
+    add("ok" if has_head else "fail", "the repository has a commit", "" if has_head else "commit something first")
+
+    p = root / ".agent-kit" / "project.md"
+    meta = {}
+    if not p.exists():
+        add("fail", "project profile", f"{p.relative_to(root)} missing: run the project-profile skill")
+    else:
+        meta, _ = xv.parse_profile(p)
+        problems = xv.profile_problems(meta)
+        add("fail" if problems else "ok", "project profile", "; ".join(problems) or str(p.relative_to(root)))
+        missing = [x for x in xv.split_list(meta.get("worktree_links")) if not (root / x).exists()]
+        if missing:
+            add("warn", "worktree_links", f"not present in this checkout: {', '.join(missing)}")
+        if meta.get("isolate_commands", True) is not False:
+            ok = sys.platform == "darwin" and shutil.which("sandbox-exec")
+            add("ok" if ok else "fail", "isolation for setup and test commands",
+                "sandbox-exec" if ok else "needs sandbox-exec (macOS); or set `isolate_commands: false`")
+
+    base = meta.get("base_branch") or ""
+    if not base:
+        o = subprocess.run(["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd=root,
+                           capture_output=True, text=True)
+        base = o.stdout.strip().replace("refs/remotes/", "") if o.returncode == 0 else "main"
+    found = next((c for c in (base, f"origin/{base}") if xv.ref_exists(root, c)), None)
+    add("ok" if found else "fail", "base branch", found or f"`{base}` not found locally (git fetch origin {base})")
+
+    verifier = xv.other(args.host)
+    ok, detail = xv.verifier_logged_in(verifier)
+    add("ok" if ok else "fail", f"verifier CLI ({verifier}) installed and logged in", detail)
+    if verifier == "claude":
+        tool = "sandbox-exec" if sys.platform == "darwin" else "bwrap"
+        add("ok" if shutil.which(tool) else "fail", "sandbox for the Claude verifier",
+            tool if shutil.which(tool) else f"`{tool}` not found; the verifier refuses to run unsandboxed")
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            add("ok", "ANTHROPIC_API_KEY is set", "ignored: the verifier uses the plan login, not the API key")
+    if args.live:
+        ok, detail = xv.live_ping(verifier)
+        add("ok" if ok else "fail", f"live call to {verifier}", detail)
+    else:
+        add("warn", f"live call to {verifier}", "skipped; `--live` proves the login works (a revoked token "
+            "still passes the status check)")
+
+    cmd = meta.get("test_command") or ""
+    if not cmd:
+        add("warn", "test_command", "empty: the verifier will look for the tests on its own")
+    elif args.run_tests:
+        t0 = time.time()
+        norm = xv.normalize_profile(dict(meta))
+        code, out = xv.run_isolated(cmd, root, norm, norm["timeout_minutes"] * 60)
+        tail = out.splitlines()[-1:] or [""]
+        add("ok" if code == 0 else "fail", f"test_command `{cmd}`",
+            f"exit {code} in {round(time.time() - t0)} s: {tail[0][:150]}")
+    else:
+        add("warn", f"test_command `{cmd}`", "not run; `--run-tests` runs it")
+
+    mem = root / ".agent-kit" / "memory"
+    script = SKILL.parent / "project-memory" / "scripts" / "memory.py"
+    if not mem.exists():
+        add("ok", "project memory", "not set up (optional)")
+    elif script.exists():
+        mr = subprocess.run([sys.executable, str(script), "check"], cwd=root, capture_output=True, text=True)
+        warns = [line for line in mr.stdout.splitlines() if line.startswith("warning:")]
+        add("ok" if mr.returncode == 0 else "fail", "project memory",
+            "; ".join(warns)[:200] or (mr.stdout.strip().splitlines() or ["check: ok"])[-1])
+    report()
+
+
+def status(args):
+    root = xv.repo_root()
+    d = run_dir(root, args.run)
+    st = load_state(d)
+    print(json.dumps({k: st[k] for k in ("branch", "base", "host", "verifier", "round", "status")}, indent=2))
+    print(f"run: {d}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("--host", required=True, choices=["claude", "codex"])
+    s.add_argument("--base")
+    v = sub.add_parser("verify")
+    v.add_argument("--run")
+    t = sub.add_parser("status")
+    t.add_argument("--run")
+    dr = sub.add_parser("doctor")
+    dr.add_argument("--host", required=True, choices=["claude", "codex"])
+    dr.add_argument("--live", action="store_true", help="make one tiny real call to the verifier")
+    dr.add_argument("--run-tests", action="store_true", help="run the profile's test_command")
+    args = ap.parse_args()
+    {"start": start, "verify": verify, "status": status, "doctor": doctor}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

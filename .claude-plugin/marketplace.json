@@ -1,0 +1,21 @@
+{
+  "name": "agent-kit",
+  "description": "Personal kit of skills, subagents and workflows for Claude Code and Codex",
+  "owner": {
+    "name": "Francisco Moral"
+  },
+  "plugins": [
+    {
+      "name": "core",
+      "source": "./plugins/core",
+      "description": "General skills, agents and workflows for any repository",
+      "category": "general"
+    },
+    {
+      "name": "kit-dev",
+      "source": "./plugins/kit-dev",
+      "description": "Tools to add skills, agents, workflows and plugins to this kit",
+      "category": "development"
+    }
+  ]
+}

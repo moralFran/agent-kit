@@ -1,0 +1,35 @@
+---
+name: skill-router
+description: "Makes agents use the available skills by default, in Claude Code and Codex: at session start the core plugin's hook gives the rule and this kit's skill catalog, and on every prompt it points at the skills that fit the request; the agent skips a skill only when the user says so. Use when the user asks why a skill was or was not used, wants to tune which prompts point to which skill, or wants routing off in a repository."
+---
+
+# Skill router
+
+The `core` plugin ships two hooks that run this skill's script, `scripts/router.py`:
+
+- **Session start:** the agent gets the rule (when a request is the kind of work a skill covers, use that skill even if
+  the user did not name it; skip it only when the user says so) and the catalog of this kit's skills. The rule also
+  covers skills from other plugins.
+- **Every prompt:** the script matches the prompt against `routes.json` and adds one line: the skills that fit, or a
+  short reminder when none matches. It adds nothing when the user opted out.
+
+## Opting out
+- **One request:** "sem skill", "no skills", "não precisa de skill", "just do it", or one skill by name: "sem
+  pr-review", "no bug-fix".
+- **One repository:** `skill_routing: false` in `.agent-kit/project.md`.
+- **Everywhere:** disable the `core` plugin's hooks (Claude Code: `/hooks`; Codex: `/hooks`).
+
+## Tune the routes
+`routes.json` in this skill's folder: for each skill, `match` (case-insensitive regular expressions, Portuguese and
+English), `names` (words for opting out of that skill) and `use` (the short reason shown to the agent). `opt_out`
+holds the phrases that switch routing off for one request. Check a prompt without running an agent:
+```
+python3 <skill folder>/scripts/router.py check "corrige esse bug no checkout"
+python3 <skill folder>/scripts/router.py catalog
+```
+A match is a hint: the agent still decides whether the request is that kind of work. Keep patterns specific; a pattern
+that fires on most prompts teaches the agent to ignore the line. After a change, run `kit test`.
+
+## Limits
+The hooks steer the agent; they cannot force a skill call. If the agent skips a fitting skill, the session-start rule
+asks it to say why. In Codex, approve the plugin's hooks once in `/hooks`.

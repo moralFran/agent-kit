@@ -1,0 +1,49 @@
+---
+name: project-profile
+description: "Creates or updates .agent-kit/project.md, the per-repository rules that agent-kit skills (such as pr-review) follow: git rules (commit, push, branches), build, test and run commands, architecture conventions, off-limits areas and review focus. Use when a kit skill reports that the profile is missing, or when the user wants to record or change project rules for agents."
+---
+
+# Project profile
+
+`.agent-kit/project.md` tells every agent-kit skill how to behave in this repository. Its front matter holds the
+settings scripts read; its body holds the rules agents follow. It overrides each skill's defaults.
+
+## Create or update it
+1. Read what the repository already documents: `AGENTS.md`, `CLAUDE.md`, `README*`, `CONTRIBUTING*`, CI files (for
+   example `.github/workflows/`), and build manifests (`package.json`, `pubspec.yaml`, `pyproject.toml`, `go.mod`,
+   `Makefile`, ...).
+2. Fill `template.md` (in this skill's folder) from what you found. Copy rules from those files; do not invent any.
+   - Commands: only ones the repository shows (CI, scripts, docs). Leave a command empty when unsure.
+   - Mark every field you could not establish with `ASK`.
+3. Show the user the draft and ask about every `ASK` item and the git rules, even when the repository seems to answer
+   them: may agents commit (and how), may they push (default: never), which branches or paths are off-limits.
+4. Write the result to `.agent-kit/project.md` with no `ASK` left.
+5. Ask whether to commit it so teammates and other agents share it. Do not commit or push on your own.
+
+## Front matter keys
+| Key | Meaning | Default |
+|---|---|---|
+| `base_branch` | branch PRs merge into | the remote's default branch |
+| `test_command` | how to run the tests | empty |
+| `lint_command` | static checks | empty |
+| `allow_commit` | may agents commit their fixes | `false` |
+| `allow_push` | may agents push | `false` (the pr-review skill never pushes) |
+| `fix_priorities` | which priorities pr-review fixes in code | `P0,P1,P2` |
+| `verifier_network` | may the second reviewer use the network (for example to download dependencies) | `false` |
+| `verifier_domains` | hosts the Claude verifier may reach, comma-separated (also turns network on) | empty |
+| `timeout_minutes` | time limit for each verification round | `30` |
+| `language` | language agents write project texts in (reviews, memory entries), for example `en` or `pt-BR` | `en` |
+| `worktree_links` | git-ignored folders the throwaway copies need, linked from your checkout, comma-separated (for example `node_modules, functions/node_modules, .dart_tool`) | empty |
+| `setup_command` | runs in each throwaway copy before tests (for example `flutter pub get --offline`). `$AGENT_KIT_SOURCE_ROOT` is your checkout, to copy a local cache from (for example `cp "$AGENT_KIT_SOURCE_ROOT/.dart_tool/package_config.json" .dart_tool/`) | empty |
+| `isolate_commands` | run `setup_command`, `test_command` and the bug-fix test with the verifier's limits: writes only in the throwaway copy and the temp folders, no internet unless `verifier_network` (localhost stays open for emulators). macOS only; set `false` elsewhere | `true` |
+| `sandbox_write_paths` | extra folders those commands may write to, comma-separated (for example an SDK cache: `~/fvm, ~/.pub-cache`) | empty |
+| `memory_stop_check` | before an agent stops, ask it to close the memory claims and handoffs its session left open | `true` |
+| `skill_routing` | remind agents at session start and on each prompt to use the skill that fits (skill-router) | `true` |
+| `specs_dir` | where the spec-first skill keeps approved specs | `docs/specs` |
+
+Values are single-line. Write lists as comma-separated text.
+
+**Which profile the flows trust.** Commands from the profile run during a review or a bug fix. When the commits under
+review add or change `.agent-kit/project.md`, pr-review uses the version from the base branch, so a branch cannot
+choose the commands that check it; a profile that exists only because of those commits is refused. Uncommitted edits
+and an untracked profile are the user's own and are used as they are.

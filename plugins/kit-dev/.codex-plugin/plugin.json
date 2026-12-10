@@ -1,0 +1,6 @@
+{
+  "name": "kit-dev",
+  "version": "0.1.0",
+  "description": "Tools to add skills, agents, workflows and plugins to this kit",
+  "skills": "./skills/"
+}

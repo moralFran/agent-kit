@@ -1,0 +1,29 @@
+{
+  "name": "agent-kit",
+  "plugins": [
+    {
+      "name": "core",
+      "source": {
+        "source": "local",
+        "path": "./plugins/core"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "General"
+    },
+    {
+      "name": "kit-dev",
+      "source": {
+        "source": "local",
+        "path": "./plugins/kit-dev"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development"
+    }
+  ]
+}

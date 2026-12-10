@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#f6f5f1;--surface:#fff;--ink:#1f2328;--muted:#5d646d;--line:#dcd9d1;--accent:#2f5d8a;--chip:#eceae4;
+--changed:#a86a12;--changed-bg:#fdf1dc;--impacted:#2c68ad;--impacted-bg:#e8f1fb;--review:#6f7680;--context-bg:#fff;
+--add:#1d7a43;--add-bg:#e5f4ea;--del:#b42318;--del-bg:#fbe8e5;--edge:#8b9099;--code-bg:#f1f0eb;
+--p0:#b42318;--p1:#c4570c;--p2:#a86a12;--p3:#5d646d;font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#141619;--surface:#1c1f23;--ink:#e7e8ea;--muted:#a3a9b1;--line:#32363c;--accent:#86b4e3;--chip:#262a30;
+--changed:#e6a444;--changed-bg:#3a2b12;--impacted:#74abea;--impacted-bg:#16283c;--review:#9aa1aa;--context-bg:#1c1f23;
+--add:#62c78e;--add-bg:#163322;--del:#f28b7f;--del-bg:#3a1c19;--edge:#7c828b;--code-bg:#23272c}}
+:root[data-theme="dark"]{--bg:#141619;--surface:#1c1f23;--ink:#e7e8ea;--muted:#a3a9b1;--line:#32363c;--accent:#86b4e3;--chip:#262a30;
+--changed:#e6a444;--changed-bg:#3a2b12;--impacted:#74abea;--impacted-bg:#16283c;--review:#9aa1aa;--context-bg:#1c1f23;
+--add:#62c78e;--add-bg:#163322;--del:#f28b7f;--del-bg:#3a1c19;--edge:#7c828b;--code-bg:#23272c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.55}
+.wrap{max-width:1180px;margin:0 auto;padding:24px 16px 64px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.eyebrow{font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--accent)}
+button,select,input{font:inherit;color:var(--ink)}
+.btn{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
+.btn:hover{border-color:var(--accent)}.btn[aria-pressed="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.banner{border-left:3px solid var(--muted);background:var(--surface);padding:10px 14px;margin:18px 0;font-size:13.5px;color:var(--muted)}
+h1{font-size:clamp(24px,3.4vw,34px);line-height:1.15;margin:10px 0 6px}
+h2{font-size:21px;margin:0 0 6px}h3{font-size:15px;margin:0 0 8px}
+.meta{color:var(--muted);font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.summary{font-size:16.5px;max-width:78ch;margin:14px 0}
+details>summary{cursor:pointer;font-weight:600}
+.note{font-size:13px;color:var(--muted);border-left:3px solid var(--line);padding:6px 12px;margin:12px 0}
+section.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:20px;margin:20px 0}
+.lead{color:var(--muted);margin:0 0 14px;max-width:90ch}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:18px 0}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.stat b{display:block;font-size:24px;line-height:1.1}.stat span{color:var(--muted);font-size:13px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px}
+.bars{width:100%;height:auto}.bars text{fill:var(--ink);font-size:12px}.bars .muted{fill:var(--muted)}
+.bar-add{fill:var(--add)}.bar-del{fill:var(--del)}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.toolbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;margin:8px 0}
+.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;color:var(--muted);margin:6px 0 10px}
+.sw{display:inline-block;width:18px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.sw.changed{border:2px solid var(--changed);background:var(--changed-bg)}.sw.impacted{border:2px dashed var(--impacted);background:var(--impacted-bg)}
+.sw.review{border:2px dotted var(--review)}.sw.context{border:1px solid var(--line)}
+.stage{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:14px}
+@media (max-width:860px){.stage{grid-template-columns:1fr}}
+.canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--bg);height:560px;overflow:hidden;touch-action:none}
+.canvas:fullscreen{height:100vh;border-radius:0}
+.canvas svg{width:100%;height:100%;cursor:grab;user-select:none}.canvas svg.drag{cursor:grabbing}
+.node rect{stroke-width:1.5;fill:var(--context-bg);stroke:var(--line)}
+.node.changed rect{stroke:var(--changed);stroke-width:2.5;fill:var(--changed-bg)}
+.node.impacted rect{stroke:var(--impacted);stroke-width:2;stroke-dasharray:7 4;fill:var(--impacted-bg)}
+.node.review rect{stroke:var(--review);stroke-width:2;stroke-dasharray:2 3}
+.node{cursor:pointer}.node:hover rect,.node.sel rect{filter:drop-shadow(0 0 4px var(--accent))}
+.node .lbl{fill:var(--ink);font-size:14px;font-weight:650}.node .role{fill:var(--muted);font-size:12px}
+.node .tag{fill:var(--muted);font-size:10.5px;font-family:ui-monospace,Menlo,monospace}
+.edge{fill:none;stroke:var(--edge);stroke-width:1.4}.edge.back{stroke-dasharray:4 4}
+.elabel{fill:var(--muted);font-size:11px;paint-order:stroke;stroke:var(--bg);stroke-width:4px}
+.arrow{fill:var(--edge)}
+.panel{border:1px solid var(--line);border-radius:10px;padding:14px;background:var(--surface);max-height:560px;overflow:auto}
+.panel .status{display:inline-block;font-size:12px;border-radius:999px;padding:2px 9px;margin:2px 0 8px;background:var(--chip)}
+.panel .status.changed{background:var(--changed-bg);color:var(--changed)}.panel .status.impacted{background:var(--impacted-bg);color:var(--impacted)}
+.cite{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;color:var(--accent);cursor:pointer;text-decoration:underline;text-underline-offset:2px;background:none;border:0;padding:0;display:inline;text-align:left;overflow-wrap:anywhere}
+.panel li{margin:4px 0}
+ul.plain{padding-left:18px;margin:6px 0}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:600;font-size:12.5px;text-transform:uppercase;letter-spacing:.04em}
+.prio{display:inline-block;font-weight:700;font-size:12px;border-radius:6px;padding:1px 7px;color:#fff}
+.P0{background:var(--p0)}.P1{background:var(--p1)}.P2{background:var(--p2)}.P3{background:var(--p3)}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+td code{background:var(--code-bg);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 10px}.filters input{flex:1;min-width:200px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.filters select{padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.file{border-top:1px solid var(--line)}.file>summary{list-style:none;display:flex;gap:10px;align-items:baseline;padding:8px 2px;font-weight:500}
+.file>summary::-webkit-details-marker{display:none}
+.st{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;border-radius:4px;padding:0 5px;background:var(--chip)}
+.path{font-family:ui-monospace,Menlo,monospace;font-size:13px;overflow-wrap:anywhere;flex:1}
+.plus{color:var(--add)}.minus{color:var(--del)}
+.hunk{margin:6px 0 12px;border:1px solid var(--line);border-radius:8px;overflow:auto;background:var(--code-bg)}
+.hunk .hh{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--muted);padding:4px 10px;border-bottom:1px solid var(--line)}
+.hunk pre{margin:0;padding:6px 0;font-family:ui-monospace,Menlo,monospace;font-size:12.5px;line-height:1.45}
+.hunk .l{display:block;padding:0 10px;white-space:pre}.hunk .a{background:var(--add-bg)}.hunk .d{background:var(--del-bg)}
+.hunk .n{display:inline-block;width:42px;color:var(--muted);user-select:none}
+.flash{outline:2px solid var(--accent);outline-offset:2px}
+footer{color:var(--muted);font-size:12.5px;margin-top:30px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top"><div class="eyebrow">Change Explorer</div><button class="btn" id="theme">Dark / light</button></div>
+  <div class="banner"><b>Contains code excerpts from this repository.</b> Share this file only where the code itself may go.</div>
+  <h1 id="title"></h1>
+  <div class="meta" id="meta"></div>
+  <p class="summary" id="summary"></p>
+  <details id="interp"><summary>Read the full interpretation</summary><div id="interp-body"></div></details>
+  <div class="note" id="disclaimer"></div>
+  <div class="stats" id="stats"></div>
+
+  <section class="card"><h2>Where the change lands</h2><p class="lead">Lines added and removed per top-level area, and the largest files.</p>
+    <div class="charts"><div><h3>By area</h3><svg class="bars" id="chart-areas" role="img" aria-label="Lines changed per area"></svg></div>
+    <div><h3>Largest files</h3><svg class="bars" id="chart-files" role="img" aria-label="Lines changed in the largest files"></svg></div></div></section>
+
+  <section class="card"><h2>Affected flows</h2>
+    <p class="lead">Boxes are components from the analysis; their status comes from the diff and the import scan, not from the analysis.</p>
+    <div class="tabs" id="tabs" role="tablist"></div>
+    <div class="toolbar"><div class="legend">
+      <span><i class="sw changed"></i>changed: one of its files is in this change</span>
+      <span><i class="sw impacted"></i>impacted: imports or is imported by changed code</span>
+      <span><i class="sw review"></i>review: flagged by the analysis</span>
+      <span><i class="sw context"></i>context</span></div>
+      <div><button class="btn" data-z="-">−</button> <button class="btn" data-z="+">+</button> <button class="btn" data-z="fit">Fit</button>
+      <button class="btn" data-z="full">Full screen</button> <button class="btn" data-z="svg">Download SVG</button></div></div>
+    <div class="legend" style="margin-top:-4px">Click a box for its evidence · scroll to zoom · drag to pan</div>
+    <div class="stage"><div class="canvas" id="canvas"><svg id="svg" role="img" aria-label="Flow diagram"></svg></div>
+      <aside class="panel" id="panel"><p class="lead">Select a box to see what it is, why it is marked, and the evidence.</p></aside></div>
+    <p class="note" id="flow-notes" hidden></p>
+  </section>
+
+  <section class="card" id="risks-card"><h2>Risks</h2><p class="lead">From the analysis, each with its citations.</p><div id="risks"></div></section>
+  <section class="card" id="checks-card"><h2>What to check, and where</h2><p class="lead">A proposal to review: nothing here was run by this report.</p><div id="checks"></div></section>
+
+  <section class="card"><h2>Changed files</h2>
+    <div class="filters"><input id="q" placeholder="Filter by path" aria-label="Filter files by path"><select id="area" aria-label="Filter by area"></select></div>
+    <div id="files"></div></section>
+  <footer id="foot"></footer>
+</div>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent), F = D.facts, A = D.analysis;
+const $ = s => document.querySelector(s);
+const SVGNS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, ...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs||{})){if(k==="text")e.textContent=v;else if(k==="cls")e.className=v;else e.setAttribute(k,v)}for(const c of kids.flat())if(c!=null)e.append(c);return e}
+function sv(tag, attrs){const e=document.createElementNS(SVGNS,tag);for(const[k,v]of Object.entries(attrs||{}))e.setAttribute(k,v);return e}
+const short = s => (s||"").slice(0,10);
+
+// ---- theme
+(function(){let t=null;try{t=localStorage.getItem("ce-theme")}catch(e){}if(t)document.documentElement.dataset.theme=t;
+$("#theme").onclick=()=>{const cur=document.documentElement.dataset.theme||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");
+const nxt=cur==="dark"?"light":"dark";document.documentElement.dataset.theme=nxt;try{localStorage.setItem("ce-theme",nxt)}catch(e){}if(cur!==nxt)draw()}})();
+
+// ---- header
+const adds=F.files.reduce((s,f)=>s+f.additions,0), dels=F.files.reduce((s,f)=>s+f.deletions,0);
+$("#title").textContent=F.title;
+$("#meta").textContent=`${F.label} · ${short(F.base)} → ${short(F.head)} · ${F.files.length} files · +${adds} −${dels} · ${F.commits.length} commit(s) · generated ${F.generated}`;
+$("#summary").textContent=A.summary;
+if(A.interpretation){for(const p of A.interpretation.split(/\n{2,}/))$("#interp-body").append(el("p",{text:p}))}else $("#interp").hidden=true;
+$("#disclaimer").textContent=`AI interpretation by ${A.model} (${A.tool}). Check the citations: generating this report did not build, test or deploy anything.`;
+const dependents=F.deps.nodes.filter(n=>!n.changed).length;
+for(const[v,l]of[[F.files.length,"files changed"],["+"+adds,"lines added"],["−"+dels,"lines removed"],[F.commits.length,"commits"],[dependents,"files that import or are imported by the change"],[F.tests.length,"related test files"]])
+  $("#stats").append(el("div",{cls:"stat"},el("b",{text:String(v)}),el("span",{text:l})));
+
+// ---- charts
+function barChart(svg, rows){const w=560,rowH=24,left=170,right=110,h=rows.length*rowH+8,max=Math.max(1,...rows.map(r=>r.a+r.d));
+  svg.setAttribute("viewBox",`0 0 ${w} ${h}`);const scale=(w-left-right)/max;
+  rows.forEach((r,i)=>{const y=i*rowH+4;const name=r.name.length>26?"…"+r.name.slice(-25):r.name;
+    const t=sv("text",{x:left-8,y:y+14,"text-anchor":"end"});t.textContent=name;const tt=sv("title");tt.textContent=r.name;t.append(tt);svg.append(t);
+    const wa=r.a*scale,wd=r.d*scale;svg.append(sv("rect",{x:left,y:y+3,width:Math.max(wa,r.a?2:0),height:14,rx:2,class:"bar-add"}));
+    svg.append(sv("rect",{x:left+wa,y:y+3,width:Math.max(wd,r.d?2:0),height:14,rx:2,class:"bar-del"}));
+    const n=sv("text",{x:left+wa+wd+6,y:y+14,class:"muted"});n.textContent=`+${r.a} −${r.d}`;svg.append(n)})}
+const byArea={};for(const f of F.files){const a=byArea[f.area]||(byArea[f.area]={name:f.area,a:0,d:0});a.a+=f.additions;a.d+=f.deletions}
+barChart($("#chart-areas"),Object.values(byArea).sort((x,y)=>(y.a+y.d)-(x.a+x.d)).slice(0,12));
+barChart($("#chart-files"),F.files.map(f=>({name:f.path,a:f.additions,d:f.deletions})).sort((x,y)=>(y.a+y.d)-(x.a+x.d)).slice(0,10));
+
+// ---- graphs
+const views=A.flows.map(f=>({title:f.title,notes:f.notes||"",nodes:f.nodes,edges:f.edges||[]}));
+(function(){const linked=new Set(F.deps.edges.flat());const nodes=F.deps.nodes.filter(n=>linked.has(n.path));let keep=nodes;const note=[];
+  if(nodes.length>60){keep=nodes.filter(n=>n.changed).concat(nodes.filter(n=>!n.changed).sort((a,b)=>b.importers-a.importers)).slice(0,60);note.push(`Showing 60 of ${nodes.length} files.`)}
+  const ids=new Set(keep.map(n=>n.path));
+  if(keep.length)views.push({title:"Dependencies",notes:`Import graph around the change (${F.deps.method}). Arrows point from the importing file to the imported one. ${note.join(" ")}`,
+    deps:true,nodes:keep.map(n=>({id:n.path,label:n.path.split("/").pop(),role:n.path.includes("/")?n.path.slice(0,n.path.lastIndexOf("/")):"(root)",kind:"module",files:[n.path],
+      status:n.changed?"changed":"impacted",changed_files:n.changed?[n.path]:[],dep:n})),edges:F.deps.edges.filter(([a,b])=>ids.has(a)&&ids.has(b)).map(([a,b])=>({from:a,to:b,label:""}))})})();
+let cur=0,vb=null,lastBox=null;
+views.forEach((v,i)=>{const b=el("button",{cls:"btn",role:"tab",text:v.title});b.onclick=()=>{cur=i;draw()};$("#tabs").append(b)});
+
+function layout(nodes, edges, dir){
+  const idx=new Map(nodes.map((n,i)=>[n.id,i])),out=nodes.map(()=>[]),inn=nodes.map(()=>[]),E=[];
+  for(const e of edges){const a=idx.get(e.from),b=idx.get(e.to);if(a==null||b==null||a===b)continue;E.push({a,b,e})}
+  const st=new Array(nodes.length).fill(0),back=new Set();
+  const adj=nodes.map(()=>[]);E.forEach((x,k)=>adj[x.a].push([x.b,k]));
+  for(let s=0;s<nodes.length;s++){if(st[s])continue;const stack=[[s,0]];st[s]=1;
+    while(stack.length){const top=stack[stack.length-1],u=top[0];if(top[1]<adj[u].length){const[v,k]=adj[u][top[1]++];if(st[v]===1)back.add(k);else if(!st[v]){st[v]=1;stack.push([v,0])}}else{st[u]=2;stack.pop()}}}
+  E.forEach((x,k)=>{if(back.has(k)){x.back=true;out[x.b].push(x.a);inn[x.a].push(x.b)}else{out[x.a].push(x.b);inn[x.b].push(x.a)}});
+  const indeg=inn.map(x=>x.length),order=[],q=nodes.map((_,i)=>i).filter(i=>!indeg[i]);
+  while(q.length){const u=q.shift();order.push(u);for(const v of out[u])if(!--indeg[v])q.push(v)}
+  const L=new Array(nodes.length).fill(0);for(const u of order)for(const v of out[u])L[v]=Math.max(L[v],L[u]+1);
+  for(const u of order)if(!inn[u].length&&out[u].length)L[u]=Math.max(0,Math.min(...out[u].map(v=>L[v]))-1); // inputs sit just before their first consumer
+  const layers=[];nodes.forEach((_,i)=>(layers[L[i]]||(layers[L[i]]=[])).push(i));
+  const pos=new Map();const setPos=()=>layers.forEach(l=>l.forEach((u,j)=>pos.set(u,j)));setPos();
+  for(let it=0;it<6;it++){const down=it%2===0;const seq=down?layers.slice(1):layers.slice(0,-1).reverse();
+    for(const l of seq){const bc=u=>{const nb=down?inn[u]:out[u];return nb.length?nb.reduce((s,v)=>s+pos.get(v),0)/nb.length:pos.get(u)};
+      l.sort((x,y)=>bc(x)-bc(y));l.forEach((u,j)=>pos.set(u,j))}}
+  const W=232,H=78,maxN=Math.max(...layers.map(l=>l.length)),xy=nodes.map(()=>null);
+  if(dir==="TB"){const GX=30,GY=74;layers.forEach((l,i)=>{const off=(maxN-l.length)*(W+GX)/2;l.forEach((u,j)=>xy[u]={x:off+j*(W+GX),y:i*(H+GY)})})}
+  else{const GX=96,GY=26;layers.forEach((l,i)=>{const off=(maxN-l.length)*(H+GY)/2;l.forEach((u,j)=>xy[u]={x:i*(W+GX),y:off+j*(H+GY)})})}
+  const xs=xy.map(p=>p.x),ys=xy.map(p=>p.y);
+  return{E,xy,W,H,dir,box:{x:Math.min(...xs)-40,y:Math.min(...ys)-40,w:Math.max(...xs)+W-Math.min(...xs)+80,h:Math.max(...ys)+H-Math.min(...ys)+(dir==="TB"?80:140)}}}
+function bestLayout(nodes,edges){const c=$("#canvas").getBoundingClientRect(),cw=Math.max(c.width,300),ch=Math.max(c.height,300);
+  const opts=["LR","TB"].map(d=>{const L=layout(nodes,edges,d);L.scale=Math.min(cw/L.box.w,ch/L.box.h);return L});
+  return opts[0].scale>=opts[1].scale*0.9?opts[0]:opts[1]}
+
+function wrap(text,n){const words=String(text||"").split(/\s+/),lines=[""];for(const w of words){if((lines[lines.length-1]+" "+w).trim().length>n){if(lines.length===2){lines[1]=lines[1].replace(/.{0,2}$/,"…");break}lines.push(w)}else lines[lines.length-1]=(lines[lines.length-1]+" "+w).trim()}return lines}
+
+function draw(){
+  [...$("#tabs").children].forEach((b,i)=>b.setAttribute("aria-pressed",i===cur));
+  const v=views[cur],svg=$("#svg");svg.replaceChildren();
+  const fn=$("#flow-notes");fn.hidden=!v.notes;fn.textContent=v.notes;
+  const defs=sv("defs"),mk=sv("marker",{id:"arr",viewBox:"0 0 10 10",refX:"9",refY:"5",markerWidth:"7",markerHeight:"7",orient:"auto-start-reverse"});
+  mk.append(sv("path",{d:"M0,0 L10,5 L0,10 z",class:"arrow"}));defs.append(mk);svg.append(defs);
+  const g=sv("g");svg.append(g);const Lo=bestLayout(v.nodes,v.edges),{E,xy,W,H,dir}=Lo;
+  const eg=sv("g"),ng=sv("g"),lg=sv("g");g.append(eg,ng,lg);
+  for(const x of E){const p=xy[x.a],q=xy[x.b];let d;
+    if(dir==="TB"){if(!x.back&&q.y>p.y){const x1=p.x+W/2,y1=p.y+H,x2=q.x+W/2,y2=q.y,dy=Math.max(30,(y2-y1)/2);d=`M${x1},${y1} C${x1},${y1+dy} ${x2},${y2-dy} ${x2},${y2}`}
+      else{const x1=p.x+W,y1=p.y+H/2,x2=q.x+W,y2=q.y+H/2,dx=60+Math.abs(y1-y2)*.15;d=`M${x1},${y1} C${x1+dx},${y1} ${x2+dx},${y2} ${x2},${y2}`}}
+    else if(!x.back&&q.x>p.x){const x1=p.x+W,y1=p.y+H/2,x2=q.x,y2=q.y+H/2,dx=Math.max(40,(x2-x1)/2);d=`M${x1},${y1} C${x1+dx},${y1} ${x2-dx},${y2} ${x2},${y2}`}
+    else{const x1=p.x+W/2,y1=p.y+H,x2=q.x+W/2,y2=q.y+H,dy=60+Math.abs(x1-x2)*.15;d=`M${x1},${y1} C${x1},${y1+dy} ${x2},${y2+dy} ${x2},${y2}`}
+    const path=sv("path",{d,class:"edge"+(x.back?" back":""),"marker-end":"url(#arr)"});eg.append(path);
+    if(x.e.label){const t=sv("text",{class:"elabel","text-anchor":"middle"});t.textContent=x.e.label;lg.append(t);
+      requestAnimationFrame(()=>{try{const m=path.getPointAtLength(path.getTotalLength()/2);t.setAttribute("x",m.x);t.setAttribute("y",m.y-4)}catch(e){}})}}
+  v.nodes.forEach((n,i)=>{const p=xy[i],grp=sv("g",{class:"node "+(n.status||"context"),transform:`translate(${p.x},${p.y})`,tabindex:"0",role:"button","aria-label":`${n.label}: ${n.status}`});
+    grp.append(sv("rect",{width:W,height:H,rx:10}));
+    const t=sv("text",{x:12,y:22,class:"lbl"});t.textContent=n.label.length>28?n.label.slice(0,27)+"…":n.label;grp.append(t);
+    wrap(n.role,36).forEach((line,j)=>{const r=sv("text",{x:12,y:40+j*14,class:"role"});r.textContent=line;grp.append(r)});
+    const tag=sv("text",{x:W-10,y:H-9,class:"tag","text-anchor":"end"});tag.textContent=(n.kind||"")+(n.status&&n.status!=="context"?" · "+n.status:"");grp.append(tag);
+    const tt=sv("title");tt.textContent=`${n.label}: ${n.role}`;grp.append(tt);
+    const pick=()=>{[...ng.children].forEach(c=>c.classList.remove("sel"));grp.classList.add("sel");showPanel(n,v)};
+    grp.addEventListener("click",pick);grp.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();pick()}});ng.append(grp)});
+  lastBox=Lo.box;initialView(Lo)}
+const MIN_SCALE=0.85;
+function initialView(Lo){fit();const c=$("#canvas").getBoundingClientRect();if(Lo.scale>=MIN_SCALE||!c.width)return;
+  const w=c.width/MIN_SCALE,h=c.height/MIN_SCALE,b=Lo.box;
+  vb=Lo.dir==="TB"?{x:b.x+(b.w-w)/2,y:b.y,w,h}:{x:b.x,y:b.y+(b.h-h)/2,w,h};setVB()}
+function setVB(){$("#svg").setAttribute("viewBox",`${vb.x} ${vb.y} ${vb.w} ${vb.h}`);prevW=$("#canvas").getBoundingClientRect().width||prevW}
+function fit(){const c=$("#canvas").getBoundingClientRect(),r=c.width/Math.max(c.height,1),b=lastBox;let w=b.w,h=b.h;if(w/h<r)w=h*r;else h=w/r;vb={x:b.x-(w-b.w)/2,y:b.y-(h-b.h)/2,w,h};setVB()}
+function zoom(f,cx,cy){const nx=cx??vb.x+vb.w/2,ny=cy??vb.y+vb.h/2;vb={x:nx-(nx-vb.x)*f,y:ny-(ny-vb.y)*f,w:vb.w*f,h:vb.h*f};setVB()}
+(function(){const svg=$("#svg");let drag=null;
+  svg.addEventListener("wheel",e=>{e.preventDefault();const r=svg.getBoundingClientRect();zoom(e.deltaY>0?1.12:1/1.12,vb.x+(e.clientX-r.left)/r.width*vb.w,vb.y+(e.clientY-r.top)/r.height*vb.h)},{passive:false});
+  svg.addEventListener("pointerdown",e=>{if(e.target.closest(".node"))return;drag={x:e.clientX,y:e.clientY,vb:{...vb}};svg.classList.add("drag");svg.setPointerCapture(e.pointerId)});
+  svg.addEventListener("pointermove",e=>{if(!drag)return;const r=svg.getBoundingClientRect();vb={...drag.vb,x:drag.vb.x-(e.clientX-drag.x)/r.width*vb.w,y:drag.vb.y-(e.clientY-drag.y)/r.height*vb.h};setVB()});
+  svg.addEventListener("pointerup",()=>{drag=null;svg.classList.remove("drag")})})();
+document.querySelectorAll("[data-z]").forEach(b=>b.onclick=()=>{const z=b.dataset.z;
+  if(z==="+")zoom(1/1.25);else if(z==="-")zoom(1.25);else if(z==="fit")fit();
+  else if(z==="full"){const c=$("#canvas");(document.fullscreenElement?document.exitFullscreen():c.requestFullscreen?.())?.then?.(()=>setTimeout(fit,80))}
+  else if(z==="svg")downloadSVG()});
+document.addEventListener("fullscreenchange",()=>setTimeout(fit,80));
+window.addEventListener("resize",()=>{if(!vb)return;const c=$("#canvas").getBoundingClientRect();if(!c.width)return;
+  const k=vb.w/(prevW||c.width),cx=vb.x+vb.w/2,cy=vb.y+vb.h/2,w=c.width*k,h=c.height*k;vb={x:cx-w/2,y:cy-h/2,w,h};prevW=c.width;setVB()});
+let prevW=0;
+
+function downloadSVG(){const cs=getComputedStyle(document.documentElement),v=n=>cs.getPropertyValue(n).trim();
+  const css=`.node rect{fill:${v("--context-bg")};stroke:${v("--line")};stroke-width:1.5}.node.changed rect{fill:${v("--changed-bg")};stroke:${v("--changed")};stroke-width:2.5}
+.node.impacted rect{fill:${v("--impacted-bg")};stroke:${v("--impacted")};stroke-width:2;stroke-dasharray:7 4}.node.review rect{stroke:${v("--review")};stroke-dasharray:2 3}
+text{font-family:-apple-system,Segoe UI,Roboto,sans-serif}.lbl{fill:${v("--ink")};font-size:13.5px;font-weight:650}.role,.tag,.elabel{fill:${v("--muted")};font-size:11.5px}
+.edge{fill:none;stroke:${v("--edge")};stroke-width:1.4}.edge.back{stroke-dasharray:4 4}.arrow{fill:${v("--edge")}}`;
+  const c=$("#svg").cloneNode(true);c.setAttribute("xmlns",SVGNS);c.setAttribute("viewBox",`${lastBox.x} ${lastBox.y} ${lastBox.w} ${lastBox.h}`);
+  const bg=sv("rect",{x:lastBox.x,y:lastBox.y,width:lastBox.w,height:lastBox.h,fill:v("--bg")});c.insertBefore(bg,c.firstChild);
+  const s=sv("style");s.textContent=css;c.insertBefore(s,c.firstChild);
+  const blob=new Blob([new XMLSerializer().serializeToString(c)],{type:"image/svg+xml"}),a=el("a",{href:URL.createObjectURL(blob),download:`${views[cur].title.replace(/\W+/g,"-").toLowerCase()}.svg`});
+  document.body.append(a);a.click();a.remove()}
+
+const tail=p=>{const s=p.split("/");return s.length>2?"…/"+s.slice(-2).join("/"):p};
+function citeButton(c,shorten){const b=el("button",{cls:"cite",text:`${shorten?tail(c.file):c.file}:${c.line}`,title:`${c.file}:${c.line} · show in the changed files`});b.onclick=()=>jumpTo(c.file);return b}
+function showPanel(n,v){const p=$("#panel");p.replaceChildren();
+  const expl={changed:"One of its files is in this change.",impacted:"One of its files imports or is imported by changed code.",review:"Flagged by the analysis for review; no file of it is in the change.",context:"Shown for context; no direct link to the change was found."}[n.status||"context"];
+  p.append(el("h3",{text:n.label}),el("div",{cls:"status "+(n.status||"context"),text:n.status||"context"}),el("p",{text:n.role}),el("p",{cls:"lead",text:expl}));
+  if(n.why)p.append(el("p",{},el("b",{text:"Why: "}),n.why));
+  if(n.dep)p.append(el("p",{cls:"lead",text:`Imported by ${n.dep.importers} file(s) · imports ${n.dep.imports} repository file(s).`}));
+  if(n.files&&n.files.length){p.append(el("h3",{text:"Files"}));const ul=el("ul",{cls:"plain"});
+    n.files.forEach(f=>{const ch=(n.changed_files||[]).includes(f);const li=el("li",{},ch?el("button",{cls:"cite",text:tail(f),title:f+" · show the diff"}):el("span",{cls:"mono",text:tail(f),title:f}),ch?" · changed":"");
+      if(ch)li.firstChild.onclick=()=>jumpTo(f);ul.append(li)});p.append(ul)}
+  if(n.evidence&&n.evidence.length){p.append(el("h3",{text:"Evidence"}));const ul=el("ul",{cls:"plain"});
+    n.evidence.forEach(c=>ul.append(el("li",{},citeButton(c,true),c.note?" · "+c.note:"")));p.append(ul)}}
+
+// ---- risks and checks
+if((A.risks||[]).length){const t=el("table",{},el("thead",{},el("tr",{},el("th",{text:"Priority"}),el("th",{text:"Risk"}),el("th",{text:"Evidence"}))));const tb=el("tbody");
+  [...A.risks].sort((a,b)=>a.priority.localeCompare(b.priority)).forEach(r=>{const ev=el("td");(r.evidence||[]).forEach((c,i)=>{if(i)ev.append(el("br"));ev.append(citeButton(c),c.note?" · "+c.note:"")});
+    tb.append(el("tr",{},el("td",{},el("span",{cls:"prio "+r.priority,text:r.priority})),el("td",{},el("b",{text:r.title}),el("div",{text:r.why||""})),ev))});t.append(tb);$("#risks").append(t)}
+else $("#risks-card").hidden=true;
+if((A.checks||[]).length){const t=el("table",{},el("thead",{},el("tr",{},el("th",{text:"Check"}),el("th",{text:"How"}),el("th",{text:"Where"}))));const tb=el("tbody");
+  A.checks.forEach(c=>tb.append(el("tr",{},el("td",{text:c.what}),el("td",{},el("code",{text:c.how||""})),el("td",{text:c.where}))));t.append(tb);$("#checks").append(t)}
+else $("#checks-card").hidden=true;
+
+// ---- files
+const areaSel=$("#area");areaSel.append(el("option",{value:"",text:"All areas"}));Object.keys(byArea).sort().forEach(a=>areaSel.append(el("option",{value:a,text:a})));
+const fileEls=new Map();
+F.files.forEach(f=>{const d=el("details",{cls:"file"});d.dataset.path=f.path;d.dataset.area=f.area;
+  d.append(el("summary",{},el("span",{cls:"st",text:f.status}),el("span",{cls:"path",text:f.path}),el("span",{cls:"plus",text:"+"+f.additions}),el("span",{cls:"minus",text:"−"+f.deletions})));
+  let filled=false;d.addEventListener("toggle",()=>{if(!d.open||filled)return;filled=true;
+    if(f.binary){d.append(el("p",{cls:"lead",text:"Binary file."}));return}
+    if(!f.hunks){d.append(el("p",{cls:"lead",text:"Diff not embedded: the report keeps its size bounded. See the repository."}));return}
+    f.hunks.forEach(h=>{const pre=el("pre");let o=h.old,nn=h.new;
+      h.lines.forEach(l=>{const c=l[0],cls=c==="+"?"l a":c==="-"?"l d":"l";const num=c==="-"?o++:c==="+"?nn++:(o++,nn++);
+        pre.append(el("span",{cls},el("span",{cls:"n",text:c==="\\"?"":String(num)}),l))});
+      d.append(el("div",{cls:"hunk"},el("div",{cls:"hh",text:`@@ -${h.old} +${h.new} @@ ${h.header}`}),pre))});
+    if(f.truncated)d.append(el("p",{cls:"lead",text:"Diff shortened for size; see the repository for the full change."}))});
+  fileEls.set(f.path,d);$("#files").append(d)});
+function applyFilter(){const q=$("#q").value.toLowerCase(),a=areaSel.value;fileEls.forEach((d,p)=>{d.hidden=!(p.toLowerCase().includes(q)&&(!a||d.dataset.area===a))})}
+$("#q").oninput=applyFilter;areaSel.onchange=applyFilter;
+function jumpTo(path){const d=fileEls.get(path);if(!d){alertless(path);return}$("#q").value="";areaSel.value="";applyFilter();d.open=true;d.scrollIntoView({behavior:"smooth",block:"start"});d.classList.add("flash");setTimeout(()=>d.classList.remove("flash"),1600)}
+function alertless(path){const p=$("#panel");p.prepend(el("p",{cls:"note",text:`${path} is not part of this change; open it in the repository.`}))}
+
+$("#foot").textContent=`Generated by agent-kit · change-explorer · ${F.repo} · head ${F.head} · ${F.tests.length?"related tests: "+F.tests.join(", "):"no related tests found by name or import"}`;
+draw();
+(function(){const m=location.hash.match(/^#node=(.+)$/);if(!m)return;const id=decodeURIComponent(m[1]);
+  const vi=views.findIndex(v=>v.nodes.some(n=>n.id===id));if(vi<0)return;if(vi!==cur){cur=vi;draw()}
+  const i=views[cur].nodes.findIndex(n=>n.id===id),g=$("#svg").querySelectorAll(".node")[i];if(g)g.dispatchEvent(new Event("click"))})();
+</script>
+</body>
+</html>
