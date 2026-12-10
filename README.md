@@ -89,7 +89,10 @@ approve again. What happens while a hook waits for approval:
 | First install, never approved | Leaves the hook out. The guard does not run and nothing is blocked, so the policy protects nothing yet. |
 | Update of a hook you approved before | Counts the hook as failed. The guard is registered to block on failure, so every shell command is blocked, even `git status`, until you approve it in `/hooks`. |
 
-Both tools also accept `moralFran/agent-kit` in place of the folder in `marketplace add`.
+**Without a clone.** Both tools also accept `moralFran/agent-kit` in place of the folder in `marketplace add`;
+the tool then keeps its own copy of the kit. There is no `~/agent-kit` folder in that case, so the commands
+below that start with `python3 ~/agent-kit/...` do not apply: ask the agent instead (the skills know where their
+scripts are), and clone the repository if you want to run `scripts/kit` or change the kit.
 
 ## What leaves your machine, and what it costs
 
@@ -112,7 +115,8 @@ Read this before using the kit in a repository whose code must not go to a secon
 
 1. Ask the agent to create the project profile (the `project-profile` skill). It writes `.agent-kit/project.md`
    with the repository's rules and its test command.
-2. Check the set-up, from the repository:
+2. Check the set-up. Ask the agent: "run the pr-review doctor with --live and --run-tests". Or run it yourself from
+   the repository, if you installed from a clone:
    ```
    python3 ~/agent-kit/plugins/core/skills/pr-review/scripts/pr_review.py doctor --host claude --live --run-tests
    ```
