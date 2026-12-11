@@ -1,5 +1,8 @@
 # Guardrails for agentic workflows
 
+The kit provides the hook. Your project defines the rules in `.agent-kit/guard.json`.
+The example below shows how to test one rule.
+
 Suppose an agent may review a release but only a maintainer may publish it. Three questions matter before the run.
 Which identity can publish? Who authorized this revision and destination? Where can you check whether publication
 happened?
@@ -64,4 +67,4 @@ unknown, record the revision, target and person responsible for checking it.
 Adapted from Francisco Moral’s *Security & Guardrails for Agentic Workflows*, v1.2 (December 2026): a proposed
 engineering baseline, not an approved security standard. No independent security review of it is recorded. The full
 guide is not published in this repository. Send corrections and questions through the repository's
-[issues](https://github.com/moralFran/agent-kit/issues).
+[issues](https://github.com/moralFran/agents-in-production-kit/issues).

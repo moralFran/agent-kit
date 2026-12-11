@@ -1,8 +1,11 @@
-# agent-kit
+# agents-in-production-kit
 
 Skills and hooks for coding agents, installable as a plugin marketplace in **Claude Code** and **Codex**. The same
 files serve both tools. The kit's main idea: a model from the other vendor checks the work (Codex verifies Claude,
 Claude verifies Codex), and scripts decide what counts as done.
+
+The marketplace inside this repository is named `agent-kit`. That is why plugins install as `core@agent-kit` and
+why the kit keeps its files in a `.agent-kit/` folder in each repository.
 
 **Before you install it, know what it is:**
 - A personal kit, built for my own repositories and published as it is. Expect changes without notice.
@@ -49,7 +52,7 @@ Two properties hold across the skills:
 Clone the repository, register the folder as a marketplace once per machine, then turn the plugins on.
 
 ```
-git clone https://github.com/moralFran/agent-kit ~/agent-kit
+git clone https://github.com/moralFran/agents-in-production-kit ~/agent-kit
 ```
 
 **Claude Code**
@@ -89,7 +92,8 @@ approve again. What happens while a hook waits for approval:
 | First install, never approved | Leaves the hook out. The guard does not run and nothing is blocked, so the policy protects nothing yet. |
 | Update of a hook you approved before | Counts the hook as failed. The guard is registered to block on failure, so every shell command is blocked, even `git status`, until you approve it in `/hooks`. |
 
-**Without a clone.** Both tools also accept `moralFran/agent-kit` in place of the folder in `marketplace add`;
+**Without a clone.** Both tools also accept `moralFran/agents-in-production-kit` in place of the folder in
+`marketplace add`;
 the tool then keeps its own copy of the kit. There is no `~/agent-kit` folder in that case, so the commands
 below that start with `python3 ~/agent-kit/...` do not apply: ask the agent instead (the skills know where their
 scripts are), and clone the repository if you want to run `scripts/kit` or change the kit.
