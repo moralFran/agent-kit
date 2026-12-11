@@ -386,9 +386,10 @@ def doctor(args):
         if missing:
             add("warn", "worktree_links", f"not present in this checkout: {', '.join(missing)}")
         if meta.get("isolate_commands", True) is not False:
-            ok = sys.platform == "darwin" and shutil.which("sandbox-exec")
-            add("ok" if ok else "fail", "isolation for setup and test commands",
-                "sandbox-exec" if ok else "needs sandbox-exec (macOS); or set `isolate_commands: false`")
+            problem = xv.isolation_problem()
+            add("fail" if problem else "ok", "isolation for setup and test commands",
+                f"{problem}; or set `isolate_commands: false`" if problem
+                else ("sandbox-exec" if sys.platform == "darwin" else "bubblewrap"))
 
     try:
         found = xv.trusted_base(root, args.base)         # never from this branch's own profile

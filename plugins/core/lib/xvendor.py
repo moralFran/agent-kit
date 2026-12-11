@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,10 @@ def profile_problems(meta):
     for dom in str(meta.get("verifier_domains") or "").split(","):
         if dom.strip() and not re.match(r"^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$", dom.strip()):
             out.append(f"`verifier_domains` entry `{dom.strip()}` is not a host name")
+    for w in split_list(meta.get("sandbox_write_paths")):
+        problem = shared_temp_problem(w)
+        if problem:
+            out.append(problem)
     for link in split_list(meta.get("worktree_links")):
         if link.startswith("/") or ".." in Path(link).parts:
             out.append(f"`worktree_links` entry `{link}` must be a path inside the repository")
@@ -573,14 +578,36 @@ def shell_argv(cmd):
     return [bash, "-o", "pipefail", "-c", cmd] if bash else ["sh", "-c", cmd]
 
 
-def run_shell(cmd, cwd, timeout, wrapper=(), env=None):
+def run_argv(argv, cwd, timeout, env=None):
     """(exit code, last lines of output). Exit 124 on timeout."""
     try:
-        r = subprocess.run([*wrapper, *shell_argv(cmd)], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                           stdin=subprocess.DEVNULL, env=env)
+        r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, stdin=subprocess.DEVNULL, env=env)
     except subprocess.TimeoutExpired:
         return 124, f"timed out after {timeout} s"
     return r.returncode, "\n".join((r.stdout + r.stderr).strip().splitlines()[-25:])
+
+
+def run_shell(cmd, cwd, timeout, env=None):
+    return run_argv(shell_argv(cmd), cwd, timeout, env=env)
+
+
+SHARED_TEMP = ("/private/tmp", "/private/var/tmp") if sys.platform == "darwin" else ("/tmp", "/var/tmp")
+
+
+def shared_temp_problem(path):
+    """"" unless `path` is a temp folder every user shares, or contains one: making that writable would undo the
+    command's private temp folder, on any system."""
+    try:
+        real = Path(os.path.expanduser(str(path))).resolve()
+    except (OSError, RuntimeError):
+        return ""
+    for shared in SHARED_TEMP:
+        target = Path(shared).resolve()
+        if real == target or real in target.parents:
+            return (f"`sandbox_write_paths` entry `{path}` is or contains the shared temp folder {shared}; isolated "
+                    "commands get a temp folder of their own. List the exact folder the tool needs instead")
+    return ""
 
 
 def sandbox_profile(writable, network, protect=(), own=()):
@@ -612,29 +639,153 @@ def user_dirs():
     return found
 
 
+# Variables that point a program at a service of the user's session (an agent, a bus, a daemon). Removed on Linux,
+# where the folders those services listen in are hidden from the command.
+SESSION_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DOCKER_HOST",
+               "GPG_AGENT_INFO", "GNOME_KEYRING_CONTROL", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "TMUX", "STY",
+               "KITTY_LISTEN_ON", "I3SOCK", "SWAYSOCK")
+SOCKET_SCAN = (("~", 4), ("/var", 5), ("/opt", 3), ("/srv", 3))     # (folder, levels below it)
+MOUNTED_SCAN = 6                # levels searched in the checkout and in each folder the profile makes writable
+# Folders the search does not enter, wherever they are: dependency trees with very many files. A socket file inside
+# one stays reachable, and the README says so. `.git` is searched: git keeps one there (fsmonitor--daemon.ipc).
+SCAN_SKIP = {"node_modules", "site-packages", "__pycache__"}
+
+
+def reachable_sockets(roots=SOCKET_SCAN):
+    """Unix socket files this user can reach under the scanned folders. A read-only mount does not stop a program
+    from connecting to a socket, and the service behind it (a container daemon, an agent) acts outside the sandbox.
+    A folder the user cannot enter is skipped: a socket in it cannot be connected to either."""
+    found = []
+
+    def walk(folder, levels):
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISSOCK(st.st_mode):
+                found.append(e.path)
+            elif stat.S_ISDIR(st.st_mode) and levels > 1 and e.name not in SCAN_SKIP:
+                walk(e.path, levels - 1)
+    for root, levels in roots:
+        walk(os.path.expanduser(root), levels)
+    return sorted(set(found))
+
+
+def bwrap_args(writable, network, protect=(), own=(), private=None, chdir=None, sockets=()):
+    """bubblewrap arguments with the meaning of sandbox_profile, plus what Linux needs; a later mount covers an
+    earlier one.
+
+    - Own namespaces for processes, IPC and host name (`--unshare-all`): `/proc` shows only the command's processes,
+      so it can neither see nor signal the host's. The network is shared only with `network`; without it the command
+      has no internet and a loopback of its own (abstract sockets included).
+    - The file system is read-only. `/run` (session and service sockets: D-Bus, container daemons, agents) and
+      `/var/tmp` are empty, and `/tmp` is the command's private temp folder: programs that ignore TMPDIR, such as
+      Java, write to `/tmp`, and other users share the real one.
+    - Then `writable`, then `protect` read-only again, then `own` writable.
+    - `sockets`: socket files that existed before the run are covered with /dev/null, so a connect fails. They come
+      after every folder mount, because mounting a folder again shows the sockets inside it again."""
+    def real(ps):
+        return [str(Path(p).expanduser().resolve()) for p in ps if Path(p).expanduser().exists()]
+    args = ["bwrap", "--unshare-all", *(["--share-net"] if network else []), "--ro-bind", "/", "/",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/var/tmp"]
+    if private:
+        args += ["--bind", str(private), "/tmp"]
+    for p in real(writable):
+        args += ["--bind", p, p]
+    for p in real(protect):
+        args += ["--ro-bind", p, p]
+    for p in real(own):
+        args += ["--bind", p, p]
+    for sock in sockets:             # last: a folder mounted above would show its own sockets again
+        args += ["--ro-bind", "/dev/null", str(sock)]
+    if network:                      # the resolver file often lives in /run, which is hidden above
+        resolv = Path("/etc/resolv.conf").resolve()
+        if resolv.is_file() and str(resolv).startswith("/run/"):
+            args += ["--ro-bind", str(resolv), str(resolv)]
+    if chdir:
+        args += ["--chdir", str(Path(chdir).resolve())]
+    return [*args, "--new-session", "--die-with-parent", "--"]
+
+
+BWRAP_BLOCKED = ("setting up uid map", "No permissions to create new namespace", "Creating new namespace failed",
+                 "Failed RTM_NEWADDR")
+
+
+def isolation_problem():
+    """"" when commands can be isolated here, otherwise what is missing, in words the user can act on."""
+    if sys.platform == "darwin":
+        return "" if shutil.which("sandbox-exec") else "`sandbox-exec` not found"
+    if sys.platform != "linux":
+        return f"no isolation for this system ({sys.platform})"
+    if not shutil.which("bwrap"):
+        return "bubblewrap is not installed (Debian/Ubuntu: `sudo apt install bubblewrap`)"
+    r = subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode == 0:
+        return ""
+    if any(x in r.stderr for x in BWRAP_BLOCKED):
+        return ("bubblewrap is installed but this system does not let it create a user namespace (Ubuntu 23.10 and "
+                "later restrict that through AppArmor). Allow it for bwrap with an AppArmor profile; the kit's README "
+                "has the steps (Linux)")
+    return f"bubblewrap does not work here: {r.stderr.strip().splitlines()[-1:] or ['no message']}"
+
+
+# The first line the command's own shell runs, inside the sandbox: it leaves a mark that the shell which interprets
+# the command started. A helper that wrote the mark and then started that shell would mark runs where it never did.
+STARTED = 'printf started > "$AGENT_KIT_STARTED" || exit 125; unset AGENT_KIT_STARTED\n'
+
+
 def run_isolated(cmd, cwd, meta, timeout, env=None, protect=()):
     """Runs a command from the profile or from the author (setup, tests) with the same limits as the verifier:
-    writes only inside `cwd`, a temp folder of its own (TMPDIR), this user's temp and cache folders and
-    `sandbox_write_paths`; never inside `protect` (the user's checkout, with the run's state), even when a writable
-    folder contains it; no internet unless verifier_network (localhost stays reachable for emulators). macOS
-    sandbox-exec; `isolate_commands: false` turns it off. The setup command also gets AGENT_KIT_SOURCE_ROOT, the
-    user's checkout, to copy local caches from (read-only)."""
+    writes only inside `cwd`, a temp folder of its own (TMPDIR), and `sandbox_write_paths`; never inside `protect`
+    (the user's checkout, with the run's state), even when a writable folder contains it; no internet unless
+    verifier_network. macOS: sandbox-exec, this user's temp and cache folders stay writable, localhost stays
+    reachable. Linux: bubblewrap (see bwrap_args). `isolate_commands: false` turns it off. The setup command also gets
+    AGENT_KIT_SOURCE_ROOT, the user's checkout, to copy local caches from (read-only).
+
+    Returns (exit code, output) of the command itself. When the sandbox could not start the command, this stops the
+    script instead: that is never reported as the command failing (a red test, a failed setup). The two are told
+    apart by a mark the command's own shell writes when it starts, never by words in the output."""
     if not meta.get("isolate_commands", True):
         return run_shell(cmd, cwd, timeout, env=env)
-    if sys.platform != "darwin" or not shutil.which("sandbox-exec"):
-        die("isolating commands needs sandbox-exec (macOS). On other systems set `isolate_commands: false` in "
-            ".agent-kit/project.md to run setup and tests without isolation.")
+    problem = isolation_problem()
+    if problem:
+        die(f"cannot isolate commands: {problem}. To run setup and tests without isolation, set "
+            "`isolate_commands: false` in .agent-kit/project.md.")
+    extra = meta.get("sandbox_write_paths", [])
+    for w in extra:
+        problem = shared_temp_problem(w)
+        if problem:
+            die(problem + ".")
     private = Path(tempfile.mkdtemp(prefix="agent-kit-tmp-"))
+    control = Path(tempfile.mkdtemp(prefix="agent-kit-run-"))
+    mark = control / "started"
     try:
         env = {**(env or os.environ), "TMPDIR": f"{private}/", "TMP": str(private), "TEMP": str(private)}
-        writable = [*user_dirs(), *meta.get("sandbox_write_paths", [])]
-        profile = sandbox_profile(writable, meta.get("verifier_network"), protect=protect, own=[cwd, private])
-        code, out = run_shell(cmd, cwd, timeout, env=env, wrapper=["sandbox-exec", "-p", profile])
+        own = [cwd, private, control]
+        if sys.platform == "darwin":
+            profile = sandbox_profile([*user_dirs(), *extra], meta.get("verifier_network"), protect=protect, own=own)
+            wrapper = ["sandbox-exec", "-p", profile]
+        else:
+            env = {k: v for k, v in env.items() if k not in SESSION_ENV}
+            mounted = [(str(Path(x).expanduser().resolve()), MOUNTED_SCAN) for x in (*extra, *protect, cwd)]
+            wrapper = bwrap_args(extra, meta.get("verifier_network"), protect=protect, own=own, private=private,
+                                 chdir=cwd, sockets=reachable_sockets((*SOCKET_SCAN, *mounted)))
+        env["AGENT_KIT_STARTED"] = str(mark)
+        code, out = run_argv([*wrapper, *shell_argv(STARTED + cmd)], cwd, timeout, env=env)
+        started = mark.exists()
     finally:
         shutil.rmtree(private, ignore_errors=True)
-    if code != 0 and "sandbox_apply" in out:
-        die("cannot isolate commands from inside another sandbox (Codex or Claude Code sandboxed shell). Run this "
-            "script outside the sandbox (escalated), as the skill says; the verifier call needs that anyway.")
+        shutil.rmtree(control, ignore_errors=True)
+    if not started:
+        die(f"the sandbox did not start the command (exit {code}), so nothing ran and this is not a result of the "
+            f"command:\n{out}\nIf this script is running inside another sandbox (the Codex or Claude Code sandboxed "
+            "shell), run it outside (escalated), as the skill says; the verifier call needs that anyway.")
     return code, out
 
 

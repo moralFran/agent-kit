@@ -14,7 +14,8 @@ why the kit keeps its files in a `.agent-kit/` folder in each repository.
 - The command guard is a reminder for the agent, not a security barrier. It reads the command text, so a script
   that runs the command inside gets past it. Rules that must hold also belong in the tools' own deny rules and in
   credentials that cannot do the forbidden thing.
-- Developed and tested on macOS. Isolation of project commands uses `sandbox-exec`; Linux is not tested.
+- Developed on macOS. On Linux the kit's own test suite passes on Ubuntu 24.04, Rocky Linux 9 and openSUSE Leap 16;
+  real sessions of Claude Code and Codex with the plugin were not run there yet. See [Linux](#linux).
 
 ## What is in it
 
@@ -45,7 +46,8 @@ Two properties hold across the skills:
 
 - Python 3.9 or later and git 2.25 or later.
 - Claude Code or Codex. `pr-review` and `bug-fix` need both, installed and logged in: one writes, the other verifies.
-- macOS for isolated commands (`sandbox-exec`). Without it, set `isolate_commands: false` in the project profile.
+- For isolated commands: `sandbox-exec` on macOS (built in) or bubblewrap on Linux ([Linux](#linux)). Where neither
+  works, set `isolate_commands: false` in the project profile.
 
 ## Install
 
@@ -97,6 +99,60 @@ approve again. What happens while a hook waits for approval:
 the tool then keeps its own copy of the kit. There is no `~/agent-kit` folder in that case, so the commands
 below that start with `python3 ~/agent-kit/...` do not apply: ask the agent instead (the skills know where their
 scripts are), and clone the repository if you want to run `scripts/kit` or change the kit.
+
+## Linux
+
+The `python3` on PATH must be 3.9 or later: the hooks run `python3`, and the guard blocks every shell command when it
+cannot start. Install git and bubblewrap, which isolates the project's setup and test commands:
+
+```
+sudo apt install git python3 bubblewrap        # Debian, Ubuntu
+sudo dnf install git python3 bubblewrap        # Fedora, RHEL, Rocky, Alma
+sudo zypper install git python3 bubblewrap     # openSUSE, SLES
+```
+
+Check it with `bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc true`. It prints nothing and exits 0 when it
+works; the `doctor` command runs the same check.
+
+**Ubuntu 23.10 and later** refuse it with `setting up uid map: Permission denied`: AppArmor stops programs from
+creating user namespaces unless a profile allows them. This profile allows it for bubblewrap only:
+
+```
+sudo tee /etc/apparmor.d/bwrap >/dev/null <<'PROFILE'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
+PROFILE
+sudo apparmor_parser -r /etc/apparmor.d/bwrap
+```
+
+What an isolated command gets on Linux:
+- **Its own processes.** `/proc` shows only what the command started; it cannot see or signal anything else on the
+  machine.
+- **A read-only file system, with the session hidden.** `/run` (D-Bus, container daemons, agents) and `/var/tmp` are
+  empty, `/tmp` is the command's own folder, removed when it ends, and the variables that point at session services
+  (`SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `DOCKER_HOST` and similar) are removed.
+- **Known socket files are masked.** A socket file that exists when the command starts is covered, so a connect to
+  it fails. The search covers your home, `/var`, `/opt` and `/srv`, your checkout (its `.git` included) and each
+  `sandbox_write_paths` folder, a few levels deep: 4 in your home, 5 in `/var`, 3 in `/opt` and `/srv`, 6 in the
+  checkout and the write paths. It does not enter `node_modules`, `site-packages` or `__pycache__`. A socket file
+  deeper than that, inside one of those three, or in another top-level folder stays reachable.
+- **Your home read-only.** A tool that keeps a cache there (`~/.npm`, `~/.gradle`, `~/.cache`) needs that folder in
+  `sandbox_write_paths` in the project profile. The shared `/tmp` and `/var/tmp` are refused there.
+- **No network unless `verifier_network`.** Without it there is no internet, and `localhost` reaches only what the
+  command itself started. With it, the command shares the machine's network, local services included.
+
+It can still read every file your user can read. The same is true on macOS, where the command can also see your
+processes and connect to your user's sockets: `sandbox-exec` is used there to stop writes and internet access only.
+
+Tested with the kit's suite, the isolation tests included, on Ubuntu 24.04 with the profile above, on
+Rocky Linux 9.9 (Python 3.9, SELinux enforcing) and on openSUSE Leap 16.1. Not tested: older releases where `python3`
+is older than 3.9 (SLES 15 and Leap 15 ship 3.6), and real sessions of the two tools with the plugin on Linux.
 
 ## What leaves your machine, and what it costs
 
