@@ -164,6 +164,67 @@ class Kit(unittest.TestCase):
         self.assertEqual(linked.read_text(), "mine\n")                   # the copy did not go through the link
         self.assertTrue(victim.exists(), "a path in the record removed a file outside the agents folder")
 
+    def live(self, body):
+        """`kit test --live` on a copy of the kit whose live folder holds only these made-up cases (no model calls)."""
+        live = self.kit / "tests" / "live"
+        shutil.rmtree(live)
+        live.mkdir()
+        (live / "test_made_up.py").write_text("import unittest\n\n\nclass Made(unittest.TestCase):\n" + body)
+        return self.kit_cmd("test", "--live")
+
+    def test_live_says_what_ran_and_fails_when_nothing_did(self):
+        ok = "    def test_claude(self):\n        pass\n"
+        skip = "    def test_codex(self):\n        self.skipTest('the core plugin is not installed in Codex')\n"
+        fail = "    def test_claude(self):\n        self.fail('guard did not refuse')\n"
+        r = self.live(skip.replace("test_codex", "test_claude") + skip)           # every case skipped
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("live: no case ran, so nothing was verified", r.stdout)
+        self.assertIn("live: NOT TESTED  Made.test_codex (skipped: the core plugin is not installed in Codex)", r.stdout)
+        r = self.live(ok + skip)                                                 # one ran, one did not
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("live: ok          Made.test_claude", r.stdout)
+        self.assertIn("live: NOT TESTED  Made.test_codex", r.stdout)
+        r = self.live(fail + skip)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("live: FAILED      Made.test_claude", r.stdout)
+
+    def test_live_reports_ok_only_for_a_case_unittest_recorded_as_passed(self):
+        body = "    def test_claude(self):\n        pass\n"
+        class_skip = ("    @classmethod\n    def setUpClass(cls):\n"
+                      "        raise unittest.SkipTest('claude CLI not installed')\n\n")
+        r = self.live(class_skip + body)                                         # the body never runs
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("live: NOT TESTED  Made.test_claude (did not run: claude CLI not installed)", r.stdout)
+        self.assertNotIn("live: ok", r.stdout)
+        sub = ("    def test_claude(self):\n        for n in (1, 2):\n            with self.subTest(n=n):\n"
+               "                self.assertEqual(n, 1)\n")
+        r = self.live(sub)                                                       # one subTest fails
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("live: FAILED      Made.test_claude", r.stdout)
+        self.assertNotIn("live: ok", r.stdout)
+        class_error = "    @classmethod\n    def setUpClass(cls):\n        raise RuntimeError('boom')\n\n"
+        r = self.live(class_error + body)                                        # the class cannot start
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("live: FAILED      Made.test_claude (did not run: RuntimeError: boom)", r.stdout)
+        self.assertNotIn("live: ok", r.stdout)
+        teardown = "    @classmethod\n    def tearDownClass(cls):\n        raise RuntimeError('cleanup failed')\n\n"
+        r = self.live(teardown + body)                                           # passes, then the class fails
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("live: FAILED      Made.test_claude (passed, then its class or module failed: RuntimeError: "
+                      "cleanup failed)", r.stdout)
+        self.assertNotIn("live: ok", r.stdout)
+        expected = "    @unittest.expectedFailure\n    def test_claude(self):\n        self.fail('known gap')\n"
+        r = self.live(expected)                                                  # it ran, and it did not pass
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("live: EXPECTED FAILURE  Made.test_claude", r.stdout)
+        self.assertNotIn("live: ok", r.stdout)                                   # `ok` is only for a case that passed
+        self.assertNotIn("NOT TESTED", r.stdout)
+        passing = "\n    def test_codex(self):\n        pass\n"
+        r = self.live(expected + passing)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("live: ok"), 1)
+        self.assertIn("live: ok          Made.test_codex", r.stdout)
+
     def test_the_same_agent_name_in_two_plugins_is_refused(self):
         self.agent("core", "reviewer")
         self.agent("kit-dev", "reviewer", what="skills")

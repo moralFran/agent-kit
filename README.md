@@ -139,6 +139,9 @@ the agent at the skill.
 The guard and the context hooks also reach subagents. `python3 scripts/kit test --live` checks that with a real
 subagent in each tool.
 
+See [Guardrails for agentic workflows](docs/guardrails.md) for a policy example with the commands that test it,
+and for what to check when a release call times out.
+
 If `python3` is missing from PATH, the guard cannot start and every shell command is blocked until it is back.
 
 ## Develop
@@ -179,6 +182,7 @@ plugins/<plugin>/
   workflows/<name>.js
   hooks/hooks.json
   lib/                                 code shared by the skills' scripts
+docs/                                  guides (guardrails for agentic workflows)
 templates/                             what `kit new` copies
 scripts/kit                            scaffold, build, check, test, list
 tests/                                 the kit's own tests

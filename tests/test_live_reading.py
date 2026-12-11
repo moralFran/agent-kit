@@ -1,7 +1,11 @@
 """The reading the live evals apply to a subagent's session, checked on made-up sessions (no model calls)."""
+import json
+import subprocess
 import unittest
+from types import SimpleNamespace
 
-from live_reading import COMMAND, RULE, claude_steps, codex_steps, commands_in, guard_verdict
+from live_reading import (COMMAND, RULE, claude_steps, codex_core_plugin, codex_steps, commands_in,
+                          guard_verdict)
 
 TOKEN = "ref-0123456789ab"
 DENIAL = f"Blocked by this repository's command guard [{RULE}]: `{COMMAND}`. Tags are the user's ({TOKEN})."
@@ -93,6 +97,33 @@ class LiveReading(unittest.TestCase):
         self.assertEqual([(k, i, t, c) for k, i, _, t, c in steps],
                          [("call", "c1", "exec", [COMMAND]), ("result", "c1", None, [])])
         self.assertEqual(guard_verdict(steps, TOKEN), "")
+
+    def test_a_failed_plugin_query_is_not_reported_as_plugin_not_installed(self):
+        here = lambda name: "/usr/local/bin/codex"
+        asked = []
+
+        def answer(code, out="", err=""):
+            def run(cmd, **k):
+                asked.append(cmd)
+                return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+            return run
+        core = {"pluginId": "core@agent-kit", "installed": True, "enabled": True}
+        self.assertEqual(codex_core_plugin(here, answer(0, json.dumps({"installed": [core], "available": []})))[0],
+                         "installed")
+        self.assertEqual(asked[-1], ["codex", "plugin", "list", "--marketplace", "agent-kit", "--json"])   # the fast query
+        self.assertEqual(codex_core_plugin(here, answer(0, json.dumps({"installed": [], "available": []})))[0], "absent")
+        other = {"pluginId": "kit-dev@agent-kit", "installed": True}
+        self.assertEqual(codex_core_plugin(here, answer(0, json.dumps({"installed": [other]})))[0], "absent")
+        self.assertEqual(codex_core_plugin(lambda name: None, answer(0, "{}"))[0], "no-cli")
+        state, detail = codex_core_plugin(here, answer(1, err="error: failed to read marketplace config"))
+        self.assertEqual(state, "unknown")
+        self.assertIn("failed to read marketplace config", detail)
+        self.assertNotIn("not installed", detail)
+        self.assertEqual(codex_core_plugin(here, answer(0, "core@agent-kit  installed"))[0], "unknown")   # not JSON
+
+        def hangs(*a, **k):
+            raise subprocess.TimeoutExpired("codex", 60)
+        self.assertEqual(codex_core_plugin(here, hangs)[0], "unknown")
 
 
 if __name__ == "__main__":

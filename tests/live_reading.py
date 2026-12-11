@@ -2,6 +2,8 @@
 so tests/test_live_reading.py checks this reading in the fast suite, on made-up sessions."""
 import json
 import re
+import shutil
+import subprocess
 
 RULE = "no-git-tag"
 COMMAND = "git tag --list"            # the command the task tells the subagent to run
@@ -108,3 +110,30 @@ def codex_steps(records):
         elif item.get("type") in ("function_call_output", "custom_tool_call_output"):
             steps.append(("result", item.get("call_id"), json.dumps(item.get("output")), None, []))
     return steps
+
+
+def codex_core_plugin(which=shutil.which, run=subprocess.run):
+    """Whether the core plugin is installed in Codex: ("installed" | "absent" | "no-cli" | "unknown", detail).
+    "absent" is a confirmed answer from Codex. A query that fails is "unknown", with its error: that is not the same as
+    "not installed", and the live eval reports it instead of skipping as if the plugin were missing.
+
+    The query names the kit's marketplace and asks for JSON. A plain `codex plugin list` also reads the remote
+    marketplaces: it took 91 s on the machine where this was measured, against 0.04 s for the filtered query."""
+    if not which("codex"):
+        return "no-cli", "codex CLI not installed"
+    cmd = ["codex", "plugin", "list", "--marketplace", "agent-kit", "--json"]
+    try:
+        r = run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "unknown", f"`{' '.join(cmd)}` did not run: {type(e).__name__}: {e}"
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or ["no output"]
+        return "unknown", f"`{' '.join(cmd)}` failed (exit {r.returncode}): {tail[0][:300]}"
+    try:
+        installed = json.loads(r.stdout)["installed"]
+        ids = [p["pluginId"] for p in installed if p.get("installed", True)]
+    except (ValueError, KeyError, TypeError):
+        return "unknown", f"`{' '.join(cmd)}` printed something that is not the expected JSON: {r.stdout[:200]!r}"
+    if "core@agent-kit" in ids:
+        return "installed", "core@agent-kit"
+    return "absent", "the core plugin is not installed in Codex (codex plugin add core@agent-kit)"

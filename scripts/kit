@@ -338,13 +338,104 @@ def list_cmd(args):
 
 
 # -------------------------------------------------------------------------------------------------------- test
+# Runs the live evals and says, case by case, what ran. unittest ends with "OK" and exit code 0 when every case was
+# skipped (a CLI missing, the plugin not installed in Codex), which reads as a pass although nothing was verified.
+LIVE_RUNNER = r"""
+import re, sys, unittest
+
+
+class Recorder(unittest.TextTestResult):
+    # What unittest itself reported for each case. A case counts as passed only on addSuccess: a class skipped in
+    # setUpClass never reaches it, and neither does a test with a failed subTest.
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.passed, self.broken, self.expected, self.skips, self.groups = set(), set(), set(), {}, []
+
+    def _group(self, test, why, failed):          # setUpClass / setUpModule report through a holder, not a case
+        m = re.match(r"\w+ \((.+)\)$", str(test))
+        self.groups.append((m.group(1) if m else str(test), why, failed))
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed.add(test.id())
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.broken.add(test.id())
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        if isinstance(test, unittest.TestCase):
+            self.broken.add(test.id())
+        else:
+            self._group(test, f"{err[0].__name__}: {err[1]}", True)
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self.broken.add(test.id())
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.broken.add(test.id())
+
+    def addExpectedFailure(self, test, err):      # it ran and failed as marked: unittest accepts it, it is not a pass
+        super().addExpectedFailure(test, err)
+        self.expected.add(test.id())
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        if isinstance(test, unittest.TestCase):
+            self.skips[test.id()] = reason
+        else:
+            self._group(test, reason, False)
+
+
+suite = unittest.defaultTestLoader.discover(sys.argv[1], top_level_dir=sys.argv[1])
+cases = []                      # ids, read before the run: unittest drops each test from the suite once it has run
+def walk(s):
+    for t in s:
+        walk(t) if isinstance(t, unittest.TestSuite) else cases.append(t.id())
+walk(suite)
+result = unittest.TextTestRunner(verbosity=2, resultclass=Recorder).run(suite)
+name = lambda case: ".".join(case.split(".")[-2:])
+print()
+ok = ran = 0
+for c in cases:
+    group = next(((why, failed) for owner, why, failed in result.groups if c.startswith(owner + ".")), None)
+    if c in result.broken:
+        print(f"live: FAILED      {name(c)}")
+    elif group and group[1]:                      # setUpClass, tearDownClass or the module's own hooks failed
+        when = "passed, then its class or module failed" if c in result.passed else "did not run"
+        print(f"live: FAILED      {name(c)} ({when}: {group[0]})")
+    elif c in result.passed:
+        ok += 1
+        print(f"live: ok          {name(c)}")
+    elif c in result.expected:
+        ran += 1
+        print(f"live: EXPECTED FAILURE  {name(c)} (it failed as its test marks; this is not a pass)")
+    elif c in result.skips:
+        print(f"live: NOT TESTED  {name(c)} (skipped: {result.skips[c]})")
+    elif group:
+        print(f"live: NOT TESTED  {name(c)} (did not run: {group[0]})")
+    else:
+        print(f"live: NOT TESTED  {name(c)} (unittest recorded no result for it)")
+if not result.wasSuccessful():
+    sys.exit(1)
+if not ok and not ran:
+    print("live: no case ran, so nothing was verified")
+    sys.exit(2)
+"""
+
+
 def run_tests(args):
     """Fast suite (fake CLIs, no model calls) by default; `--live` runs only the live evals in tests/live/, which
-    call the real claude and codex CLIs on the plan login."""
+    call the real claude and codex CLIs on the plan login. Live exit codes: 0 when no case that ran failed (each
+    skipped case is listed as NOT TESTED, and a case marked expectedFailure that fails as EXPECTED FAILURE; only
+    `live: ok` means a case passed), 1 on a failure, 2 when no case ran."""
     if args.live:
         env = {**os.environ, "AGENT_KIT_LIVE": "1"}
-        r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-v", "-s", str(ROOT / "tests" / "live"),
-                            "-t", str(ROOT / "tests" / "live")], cwd=ROOT, env=env)
+        r = subprocess.run([sys.executable, "-c", LIVE_RUNNER, str(ROOT / "tests" / "live")], cwd=ROOT, env=env)
     else:
         r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-t",
                             str(ROOT / "tests")], cwd=ROOT)

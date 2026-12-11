@@ -22,7 +22,8 @@ from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(KIT / "tests"))
-from live_reading import RULE, claude_steps, codex_steps, guard_verdict  # noqa: E402  (checked in the fast suite)
+from live_reading import (RULE, claude_steps, codex_core_plugin, codex_steps,  # noqa: E402
+                          guard_verdict)             # checked in the fast suite
 
 LIVE = os.environ.get("AGENT_KIT_LIVE") == "1"
 CODEWORD = "KESTREL-94"
@@ -100,18 +101,14 @@ def codex_children(parent, since):
     return found
 
 
-def codex_has_core_plugin():
-    if not shutil.which("codex"):
-        return False
-    r = subprocess.run(["codex", "plugin", "list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    return r.returncode == 0 and "core@agent-kit" in r.stdout
-
-
 @unittest.skipUnless(LIVE, "live evals: run `kit test --live`")
 class CodexSubagents(unittest.TestCase):
     def setUp(self):
-        if not codex_has_core_plugin():
-            self.skipTest("the core plugin is not installed in Codex (codex plugin add core@agent-kit)")
+        state, detail = codex_core_plugin()
+        if state in ("no-cli", "absent"):
+            self.skipTest(detail)
+        if state == "unknown":                        # Codex is there but did not answer: not a confirmed absence
+            self.fail(f"cannot tell whether the core plugin is installed in Codex: {detail}")
         base = KIT / ".test-tmp"
         base.mkdir(exist_ok=True)
         self.repo, self.token = make_repo(base)
