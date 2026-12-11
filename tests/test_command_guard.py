@@ -153,6 +153,34 @@ class Guard(RepoCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown keys", r.stderr)
 
+    def test_without_blocks_a_command_that_lacks_the_required_option(self):
+        policy = {"rules": [{"id": "wt-detached", "command": "git", "args": ["worktree", "add"],
+                             "without": ["--detach", "-d"], "reason": "Detached worktrees only."}]}
+        self.write(".agent-kit/guard.json", json.dumps(policy))
+        for line in ("git worktree add ../wt main", "git worktree add ../wt", "git worktree add -b x ../wt main",
+                     "cd x && git worktree add ../wt"):
+            self.assertEqual(self.check(line).returncode, 1, line)
+        for line in ("git worktree add --detach ../wt main", "git worktree add -d ../wt main", "git worktree list",
+                     "git worktree remove ../wt", "git status"):
+            self.assertEqual(self.check(line).returncode, 0, line)
+
+    def test_a_linked_worktree_is_ruled_by_the_main_checkouts_policy(self):
+        """The worktree holds another revision's files; its copy of the policy, or the lack of one, does not count."""
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "policy")
+        wt = self.tmp / "wt"
+        self.git("worktree", "add", "-q", "--detach", str(wt), "HEAD")
+        self.addCleanup(lambda: self.git("worktree", "remove", "--force", str(wt)))
+        (wt / ".agent-kit" / "guard.json").write_text(json.dumps({"rules": []}))        # weakened in the worktree
+        payload = {"tool_name": "Bash", "tool_input": {"command": BLOCKED[0]}, "cwd": str(wt)}
+        r, out = self.hook(payload)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny", r.stdout + r.stderr)
+        (wt / ".agent-kit" / "guard.json").unlink()                                   # or missing there
+        r, out = self.hook(payload)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny", r.stdout + r.stderr)
+        r, out = self.hook({**payload, "tool_input": {"command": "git status"}})
+        self.assertIsNone(out)                                                        # allowed commands still pass
+
     def test_the_guard_hook_blocks_when_it_cannot_run(self):
         """The script denies on its own errors; `onFailure: block` covers the cases where it never answers (cannot
         start, times out, prints invalid output). Without it the runtime lets the command through."""

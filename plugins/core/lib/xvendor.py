@@ -610,9 +610,24 @@ def shared_temp_problem(path):
     return ""
 
 
+# Unix sockets outside the command's own folders that it may connect to. One entry: the system resolver. Measured on
+# macOS 27: without it, looking up a host name fails (`localhost` still resolves, from the hosts file); with it, the
+# lookup works. The logging socket is not listed: a syslog call returns normally without it.
+MAC_SYSTEM_SOCKETS = ("/private/var/run/mDNSResponder",)
+
+
 def sandbox_profile(writable, network, protect=(), own=()):
-    """sandbox-exec rules; the last matching rule wins. Writes: `writable` folders, minus `protect`, plus `own`
-    (the command's working copy and private temp folder, writable even if they sit inside a protected one)."""
+    """sandbox-exec rules; the last matching rule wins.
+
+    - Writes: `writable` folders, minus `protect`, plus `own` (the command's working copy and private temp folder,
+      writable even if they sit inside a protected one).
+    - Unix sockets: the command may connect only to a socket whose path is the system resolver's or lies inside
+      `own`. A socket is a door to a service that acts outside the sandbox (a container daemon, the SSH agent), and a
+      read-only rule does not close it. The rule goes by the path connected to: it does not ask who created the
+      socket, and it does not restrict listening.
+    - Signals: only to processes inside the same sandbox, so the command cannot stop the user's other programs.
+    - Network: no internet without `network`; localhost stays reachable for emulators. With `network`, everything.
+    macOS has no namespaces: the command still sees the list of processes and reads what the user can read."""
     def q(p):
         return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
     def subpaths(ps):
@@ -623,6 +638,12 @@ def sandbox_profile(writable, network, protect=(), own=()):
         rules.append(f"(deny file-write* {subpaths(protect)})")
     if own:
         rules.append(f"(allow file-write* {subpaths(own)})")
+    rules += ["(deny signal)", "(allow signal (target same-sandbox))", "(deny network-outbound (remote unix-socket))",
+              "(allow network-outbound " + " ".join(f"(remote unix-socket (path-literal {q(x)}))"
+                                                    for x in MAC_SYSTEM_SOCKETS) + ")"]
+    if own:
+        rules.append("(allow network-outbound " + " ".join(
+            f"(remote unix-socket (subpath {q(Path(p).expanduser().resolve())}))" for p in own) + ")")
     if not network:
         rules += ["(deny network-outbound (remote ip))", '(allow network-outbound (remote ip "localhost:*"))']
     return "\n".join(rules)
@@ -639,8 +660,8 @@ def user_dirs():
     return found
 
 
-# Variables that point a program at a service of the user's session (an agent, a bus, a daemon). Removed on Linux,
-# where the folders those services listen in are hidden from the command.
+# Variables that point a program at a service of the user's session (an agent, a bus, a daemon). Removed, since the
+# command may not reach those services.
 SESSION_ENV = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DOCKER_HOST",
                "GPG_AGENT_INFO", "GNOME_KEYRING_CONTROL", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "TMUX", "STY",
                "KITTY_LISTEN_ON", "I3SOCK", "SWAYSOCK")
@@ -768,11 +789,11 @@ def run_isolated(cmd, cwd, meta, timeout, env=None, protect=()):
     try:
         env = {**(env or os.environ), "TMPDIR": f"{private}/", "TMP": str(private), "TEMP": str(private)}
         own = [cwd, private, control]
+        env = {k: v for k, v in env.items() if k not in SESSION_ENV}
         if sys.platform == "darwin":
             profile = sandbox_profile([*user_dirs(), *extra], meta.get("verifier_network"), protect=protect, own=own)
             wrapper = ["sandbox-exec", "-p", profile]
         else:
-            env = {k: v for k, v in env.items() if k not in SESSION_ENV}
             mounted = [(str(Path(x).expanduser().resolve()), MOUNTED_SCAN) for x in (*extra, *protect, cwd)]
             wrapper = bwrap_args(extra, meta.get("verifier_network"), protect=protect, own=own, private=private,
                                  chdir=cwd, sockets=reachable_sockets((*SOCKET_SCAN, *mounted)))

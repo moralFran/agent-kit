@@ -7,7 +7,9 @@ description: "Turns a repository's command rules (never push, read-only git, no 
 
 The `core` plugin ships a PreToolUse hook on the shell tool, for Claude Code and Codex. Before any command runs, it
 reads `<repo>/.agent-kit/guard.json` and blocks what the policy forbids, with the reason shown to the agent. Without
-the file it does nothing. On any internal error it blocks, so a broken policy never lets a command through. The hook
+the file it does nothing. In a linked git worktree the policy is read from the main checkout, so the revision checked
+out in the worktree cannot choose its own rules. On any internal error it blocks, so a broken policy never lets a
+command through. The hook
 is registered with `"onFailure": "block"`, so a guard that cannot start, times out or prints invalid output also
 blocks the command (checked in a real Claude Code session: without it, the command ran). The cost: if `python3`
 disappears from PATH, every shell command is blocked until it is back.
@@ -68,6 +70,8 @@ the parser cannot read is blocked as a whole; rewrite it more simply.
    ```
    - `command`: the program (or a list). `args`: positional arguments in order, each a glob or a list of globs
      (options are skipped). `flags`: at least one of these options. `any`: any argument matches one of these globs.
+     `without`: none of these options is present, for a command that is fine only with a given option, e.g.
+     `{"command": "git", "args": ["worktree", "add"], "without": ["--detach", "-d"], "reason": "..."}`.
    - A rule with only `command` blocks the program itself.
 3. Check it, with commands that must be blocked and commands that must pass:
    ```

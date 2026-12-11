@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -732,36 +733,38 @@ class Isolation(RepoCase):
         self.assertTrue(any("shared temp folder" in x for x in xv.profile_problems(
             {"base_branch": "main", "sandbox_write_paths": f"~/.npm, {SHARED_TMP}"})))
 
-    @unittest.skipUnless(sys.platform == "linux", "bubblewrap is the Linux sandbox")
-    def test_linux_commands_cannot_see_or_signal_the_hosts_processes(self):
+    def test_commands_cannot_signal_the_hosts_processes(self):
+        """Linux also hides them (own process namespace). macOS has no namespaces: the list stays visible."""
         sentinel = subprocess.Popen(["sleep", "300"])
-        self.addCleanup(sentinel.kill)
-        probe = (f"if kill -0 {sentinel.pid} 2>/dev/null; then echo CAN-SIGNAL; fi; "
-                 f"if [ -e /proc/{sentinel.pid}/cmdline ] && grep -qa sleep /proc/{sentinel.pid}/cmdline; "
-                 "then echo CAN-SEE; fi; echo processes=$(ls /proc | grep -c '^[0-9]')")
+        self.addCleanup(lambda: (sentinel.kill(), sentinel.wait()))
+        probe = (f"kill -TERM {sentinel.pid} 2>/dev/null; "
+                 "sleep 30 & kill -TERM $! && wait $!; echo own-child-exit=$?; "      # its own processes still obey it
+                 f"if [ -e /proc/{sentinel.pid}/cmdline ]; then echo CAN-SEE; fi; "
+                 "if [ -d /proc/1 ]; then echo processes=$(ls /proc | grep -c '^[0-9]'); fi")
         code, out = xv.run_isolated(probe, self.repo, {"timeout_minutes": 1}, 60)
         self.assertEqual(code, 0, out)
-        self.assertNotIn("CAN-SIGNAL", out)
-        self.assertNotIn("CAN-SEE", out)
-        self.assertLess(int(out.split("processes=")[1].split()[0]), 10, out)     # only the command's own
-        self.assertIsNone(sentinel.poll(), "the sentinel died")
+        time.sleep(0.3)
+        self.assertIsNone(sentinel.poll(), "a command inside the sandbox stopped a process outside it")
+        self.assertIn("own-child-exit=143", out)                          # 128 + SIGTERM: the signal reached its child
+        if sys.platform == "linux":
+            self.assertNotIn("CAN-SEE", out)
+            self.assertLess(int(out.split("processes=")[1].split()[0]), 10, out)     # only the command's own
 
-    @unittest.skipUnless(sys.platform == "linux", "bubblewrap is the Linux sandbox")
-    def test_linux_commands_cannot_reach_the_hosts_unix_sockets(self):
+    def test_commands_cannot_reach_the_hosts_unix_sockets(self):
         import socket
-        home_dir = Path.home() / f".agent-kit-test-{os.getpid()}"
+        home_dir = Path.home() / f".akt-{os.getpid()}"                    # short: socket paths have a length limit
         home_dir.mkdir()
         self.addCleanup(shutil.rmtree, home_dir, ignore_errors=True)
         cache = home_dir / "cache"                                       # listed in sandbox_write_paths below
         deep = self.repo / "tmp" / "sockets"                              # inside the user's checkout
         for d in (cache / "a" / "b", deep):
             d.mkdir(parents=True)
-        places = {"home": home_dir / "svc.sock", "shared-tmp": Path(SHARED_TMP) / f"agent-kit-test-{os.getpid()}.sock",
+        places = {"home": home_dir / "svc.sock", "shared-tmp": Path(SHARED_TMP) / f"akt-{os.getpid()}.sock",
                   "writable-cache": cache / "a" / "b" / "daemon.sock", "checkout": deep / "app.sock",
                   "git-dir": self.repo / ".git" / "fsmonitor--daemon.ipc"}
         runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
         if runtime.is_dir() and os.access(runtime, os.W_OK):
-            places["session"] = runtime / f"agent-kit-test-{os.getpid()}.sock"
+            places["session"] = runtime / f"akt-{os.getpid()}.sock"
         servers = []
         for where, path in places.items():
             srv = socket.socket(socket.AF_UNIX)
@@ -769,13 +772,15 @@ class Isolation(RepoCase):
             srv.listen(1)
             servers.append(srv)
             self.addCleanup(path.unlink, missing_ok=True)
-        abstract = socket.socket(socket.AF_UNIX)
-        abstract.bind("\0agent-kit-test-%d" % os.getpid())
-        abstract.listen(1)
-        servers.append(abstract)
+        targets = {k: str(v) for k, v in places.items()}
+        if sys.platform == "linux":                                       # abstract sockets exist only on Linux
+            abstract = socket.socket(socket.AF_UNIX)
+            abstract.bind("\0akt-%d" % os.getpid())
+            abstract.listen(1)
+            servers.append(abstract)
+            targets["abstract"] = "\\0akt-%d" % os.getpid()
         for srv in servers:
             self.addCleanup(srv.close)
-        targets = {**{k: str(v) for k, v in places.items()}, "abstract": "\\0agent-kit-test-%d" % os.getpid()}
         probe = ("import socket\n"
                  f"for where, path in {targets!r}.items():\n"
                  "    s = socket.socket(socket.AF_UNIX)\n"
@@ -783,7 +788,13 @@ class Isolation(RepoCase):
                  "        s.connect(path.replace('\\\\0', '\\0'))\n"
                  "        print('REACHED', where)\n"
                  "    except OSError as e:\n"
-                 "        print('blocked', where, type(e).__name__)\n")
+                 "        print('blocked', where, type(e).__name__)\n"
+                 "mine = socket.socket(socket.AF_UNIX)\n"                # a socket the command makes in its own copy
+                 "mine.bind('mine.sock')\n"
+                 "mine.listen(1)\n"
+                 "socket.socket(socket.AF_UNIX).connect('mine.sock')\n"
+                 "print('own socket ok')\n"
+                 "print('localhost', socket.gethostbyname('localhost'))\n")
         copy = self.tmp / "copy"
         copy.mkdir()
         (copy / "probe.py").write_text(probe)
@@ -794,11 +805,37 @@ class Isolation(RepoCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("REACHED", out)
         self.assertEqual(out.count("blocked"), len(targets), out)
+        self.assertIn("own socket ok", out)                               # its own sockets keep working
+        self.assertIn("localhost 127.0.0.1", out)                         # smoke check only: localhost is in the hosts file
         self.assertTrue((cache / "written").exists())                     # the cache folder itself stays writable
-        for where in ("SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
+        for where in ("SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DOCKER_HOST"):
             env = {**os.environ, where: "/run/user/0/x"}
             code, out = xv.run_isolated(f'echo "[${{{where}}}]"', self.repo, {"timeout_minutes": 1}, 60, env=env)
             self.assertIn("[]", out, where)                               # the pointer to the session is gone
+
+    @unittest.skipUnless(sys.platform == "darwin", "the allowed-socket list is part of the macOS profile")
+    def test_on_macos_a_socket_outside_the_copy_is_reachable_only_when_its_path_is_listed(self):
+        import socket
+        folder = Path.home() / f".akt-{os.getpid()}-x"                    # short, outside the copy
+        folder.mkdir()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = (folder / "svc.sock").resolve()
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(str(path))
+        srv.listen(2)
+        self.addCleanup(srv.close)
+        probe = ("python3 -c \"import socket; s = socket.socket(socket.AF_UNIX); "
+                 f"s.connect('{path}'); print('REACHED')\"")
+        code, out = xv.run_isolated(probe, self.repo, {"timeout_minutes": 1}, 60)
+        self.assertNotEqual(code, 0, out)                                 # not listed: the connect is refused
+        self.assertIn("PermissionError", out)
+        listed = xv.MAC_SYSTEM_SOCKETS
+        self.addCleanup(setattr, xv, "MAC_SYSTEM_SOCKETS", listed)
+        xv.MAC_SYSTEM_SOCKETS = (*listed, str(path))
+        code, out = xv.run_isolated(probe, self.repo, {"timeout_minutes": 1}, 60)
+        self.assertEqual(code, 0, out)                                    # listed: the same connect goes through
+        self.assertIn("REACHED", out)
+        self.assertEqual(listed, ("/private/var/run/mDNSResponder",))     # the README names exactly this one
 
     def test_a_protected_checkout_stays_read_only_even_inside_a_writable_folder(self):
         target = self.repo / "escaped.txt"

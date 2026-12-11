@@ -147,8 +147,19 @@ What an isolated command gets on Linux:
 - **No network unless `verifier_network`.** Without it there is no internet, and `localhost` reaches only what the
   command itself started. With it, the command shares the machine's network, local services included.
 
-It can still read every file your user can read. The same is true on macOS, where the command can also see your
-processes and connect to your user's sockets: `sandbox-exec` is used there to stop writes and internet access only.
+On macOS (`sandbox-exec`) the rules are:
+- **Writes** only in the command's copy, its temp folder, the folders in `sandbox_write_paths`, and your user's own
+  temp and cache folders (`/var/folders/...`, where Java and compilers write whatever `TMPDIR` says). Never in your
+  checkout or in the shared `/private/tmp`.
+- **Network.** With `verifier_network` off, direct outbound IP connections are limited to localhost. The system
+  resolver can still make DNS queries. Turning `verifier_network` on allows connections to external IP addresses.
+- **Unix sockets:** the command may connect only to a socket whose path is inside its copy or its temp folder, or to
+  the system resolver's. The Docker socket and the SSH agent are therefore out of reach. The rule goes by the path
+  connected to: it does not check who created the socket, and it does not stop the command from listening on one.
+- **Signals** reach only the command's own processes.
+- macOS has no namespaces, so the command still sees the list of processes.
+
+On both systems the command can read every file your user can read.
 
 Tested with the kit's suite, the isolation tests included, on Ubuntu 24.04 with the profile above, on
 Rocky Linux 9.9 (Python 3.9, SELinux enforcing) and on openSUSE Leap 16.1. Not tested: older releases where `python3`

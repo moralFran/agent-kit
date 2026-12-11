@@ -487,6 +487,8 @@ def matches(rule, cmd):
             return False
     if rule.get("flags") and not any(glob_any(o, rule["flags"]) for o in opts):
         return False
+    if rule.get("without") and any(glob_any(o, rule["without"]) for o in opts):
+        return False                                           # the option that makes the command acceptable is there
     if rule.get("any") and not any(glob_any(a, rule["any"]) for a in cmd[1:]):
         return False
     return True
@@ -506,7 +508,7 @@ def load_policy(root):
     for i, r in enumerate(rules):
         if not isinstance(r, dict) or "command" not in r or not isinstance(r.get("reason"), str):
             raise GuardError(f"{p}: rules[{i}] needs `command` and `reason`")
-        unknown = set(r) - {"id", "command", "args", "flags", "any", "reason"}
+        unknown = set(r) - {"id", "command", "args", "flags", "without", "any", "reason"}
         if unknown:
             raise GuardError(f"{p}: rules[{i}] has unknown keys {sorted(unknown)}")
     return rules
@@ -528,8 +530,18 @@ def decide(rules, line):
 
 
 def repo_root(cwd):
+    """The folder whose `.agent-kit/guard.json` rules this command. In a linked worktree that is the main checkout,
+    when it has a policy: the worktree holds whatever revision was checked out there (an old commit, or the branch
+    under review), and that copy must not choose the rules. Otherwise the top of the repository `cwd` is in."""
     r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True)
-    return Path(r.stdout.strip()) if r.returncode == 0 else Path(cwd)
+    top = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else Path(cwd)
+    w = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=cwd, capture_output=True, text=True)
+    first = next((line[len("worktree "):] for line in w.stdout.splitlines() if line.startswith("worktree ")), "")
+    if w.returncode == 0 and first:
+        main = Path(first)
+        if main != top and (main / ".agent-kit" / "guard.json").exists():
+            return main
+    return top
 
 
 def deny(message):
